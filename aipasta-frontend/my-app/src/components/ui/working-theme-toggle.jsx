@@ -1,161 +1,110 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { IconSun, IconMoon } from '@tabler/icons-react';
 
 const ThemeToggle = ({ className = '', size = 'md' }) => {
   const [theme, setTheme] = useState('dark');
   const [mounted, setMounted] = useState(false);
 
   const sizeClasses = {
-    sm: 'w-8 h-8',
-    md: 'w-10 h-10',
-    lg: 'w-12 h-12',
+    sm: 'w-8 h-8 rounded-lg',
+    md: 'w-9 h-9 rounded-xl',
+    lg: 'w-11 h-11 rounded-xl',
   };
 
   const iconSizeClasses = {
     sm: 'w-4 h-4',
-    md: 'w-5 h-5',
-    lg: 'w-6 h-6',
+    md: 'w-[18px] h-[18px]',
+    lg: 'w-5 h-5',
   };
 
-  useEffect(() => {
-    // Get initial theme - default to dark mode
-    const savedTheme = localStorage.getItem('aipasta-theme') || 'dark';
-    
-    // Double-check that the document has the correct theme class
-    const currentDocumentTheme = document.documentElement.classList.contains('dark') ? 'dark' : 'light';
-    
-    // Use the theme that's already applied to the document, or the saved theme
-    const finalTheme = currentDocumentTheme === 'dark' || currentDocumentTheme === 'light' ? currentDocumentTheme : savedTheme;
-    
-    setTheme(finalTheme);
-    
-    // Only apply theme if it doesn't match what's already on the document
-    if (currentDocumentTheme !== finalTheme) {
-      applyTheme(finalTheme);
-    }
-    
-    setMounted(true);
-  }, []);
+  const applyTheme = useCallback((nextTheme) => {
+    const html = document.documentElement;
+    html.classList.remove('light', 'dark');
+    html.classList.add(nextTheme);
+    html.setAttribute('data-theme', nextTheme);
+    html.style.colorScheme = nextTheme;
 
-  const applyTheme = (newTheme) => {
-    const htmlElement = document.documentElement;
-    const bodyElement = document.body;
-    
-    // Remove existing theme classes
-    htmlElement.classList.remove('light', 'dark');
-    bodyElement.classList.remove('light', 'dark');
-    
-    // Add new theme class
-    htmlElement.classList.add(newTheme);
-    bodyElement.classList.add(newTheme);
-    
-    // Also set data attribute for additional CSS targeting
-    htmlElement.setAttribute('data-theme', newTheme);
-    
-    // Force style recalculation
-    htmlElement.style.colorScheme = newTheme;
-    
-    // Update CSS custom properties directly
-    if (newTheme === 'dark') {
-      document.documentElement.style.setProperty('--bg-primary', '#1a1a1a');
-      document.documentElement.style.setProperty('--text-primary', '#e5e5e5');
-      document.documentElement.style.setProperty('--bg-secondary', '#2a2a2a');
-      document.documentElement.style.setProperty('--text-secondary', '#b5b5b5');
-      
-      // Force body styling directly
-      bodyElement.style.backgroundColor = '#1a1a1a';
-      bodyElement.style.color = '#e5e5e5';
-    } else {
-      document.documentElement.style.setProperty('--bg-primary', '#ffffff');
-      document.documentElement.style.setProperty('--text-primary', '#1e293b');
-      document.documentElement.style.setProperty('--bg-secondary', '#f8fafc');
-      document.documentElement.style.setProperty('--text-secondary', '#64748b');
-      
-      // Force body styling directly
-      bodyElement.style.backgroundColor = '#ffffff';
-      bodyElement.style.color = '#1e293b';
-    }
-    
-    // Force a style recalculation
-    htmlElement.offsetHeight; // trigger reflow
-    
-    // Find main containers and apply theme classes
-    const mainContainers = document.querySelectorAll('main, .container, [class*="bg-"]');
-    mainContainers.forEach(container => {
-      container.classList.remove('light', 'dark');
-      container.classList.add(newTheme);
-    });
-    
-
-  };
-
-  const toggleTheme = () => {
-    if (!mounted) return; // Prevent theme changes before component is fully mounted
-    
-    const newTheme = theme === 'light' ? 'dark' : 'light';
-    
-    setTheme(newTheme);
-    applyTheme(newTheme);
-    
-    // Save to localStorage
     try {
-      localStorage.setItem('aipasta-theme', newTheme);
+      localStorage.setItem('aipasta-theme', nextTheme);
     } catch (error) {
       console.error('Failed to save theme to localStorage:', error);
     }
+  }, []);
+
+  useEffect(() => {
+    let initialTheme = 'dark';
+    try {
+      const saved = localStorage.getItem('aipasta-theme');
+      if (saved === 'light' || saved === 'dark') {
+        initialTheme = saved;
+      } else if (document.documentElement.classList.contains('light')) {
+        initialTheme = 'light';
+      }
+    } catch {
+      initialTheme = document.documentElement.classList.contains('light') ? 'light' : 'dark';
+    }
+
+    setTheme(initialTheme);
+    applyTheme(initialTheme);
+    setMounted(true);
+  }, [applyTheme]);
+
+  const toggleTheme = () => {
+    if (!mounted) return;
+    const nextTheme = theme === 'light' ? 'dark' : 'light';
+    setTheme(nextTheme);
+    applyTheme(nextTheme);
   };
 
-  if (!mounted) return null;
+  const nextLabel = theme === 'light' ? 'dark' : 'light';
 
   return (
     <button
+      type="button"
       onClick={toggleTheme}
+      disabled={!mounted}
+      aria-label={mounted ? `Switch to ${nextLabel} mode` : 'Toggle color theme'}
+      aria-pressed={mounted ? theme === 'dark' : undefined}
+      title={mounted ? `Switch to ${nextLabel} mode` : 'Toggle theme'}
       className={`
-        ${sizeClasses[size]}
-        relative rounded-lg
-        transition-all duration-200 ease-in-out
-        focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2
-        group
+        ${sizeClasses[size] || sizeClasses.md}
+        relative inline-flex items-center justify-center shrink-0
+        border border-slate-200/90 dark:border-white/10
+        bg-white/90 dark:bg-zinc-900/90
+        text-slate-700 dark:text-zinc-200
+        shadow-sm
+        hover:bg-slate-100 dark:hover:bg-zinc-800
+        hover:border-slate-300 dark:hover:border-white/20
+        active:scale-[0.97]
+        transition-[transform,background-color,border-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]
+        focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500 focus-visible:ring-offset-2
+        focus-visible:ring-offset-white dark:focus-visible:ring-offset-zinc-950
+        disabled:opacity-70
         ${className}
       `}
-      style={{
-        backgroundColor: theme === 'dark' ? '#374151' : '#f3f4f6',
-        borderColor: theme === 'dark' ? '#4b5563' : '#d1d5db',
-        borderWidth: '2px',
-        borderStyle: 'solid',
-        boxShadow: theme === 'dark' ? '0 0 0 1px #7c3aed' : '0 0 0 1px #f59e0b',
-      }}
-      title={`Switch to ${theme === 'light' ? 'dark' : 'light'} mode`}
-      aria-label={`Switch to ${theme === 'light' ? 'dark' : 'light'} mode`}
     >
-      {/* Sun Icon */}
-      <svg
+      <IconSun
+        aria-hidden="true"
+        stroke={1.9}
         className={`
-          ${iconSizeClasses[size]}
-          absolute top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2
-          transition-all duration-300 ease-in-out
-          ${theme === 'dark' ? 'opacity-0 rotate-90 scale-0' : 'opacity-100 rotate-0 scale-100'}
+          ${iconSizeClasses[size] || iconSizeClasses.md}
+          absolute text-amber-500
+          transition-[transform,opacity] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)]
+          ${!mounted || theme === 'dark' ? 'opacity-0 scale-90 rotate-45' : 'opacity-100 scale-100 rotate-0'}
         `}
-        fill="#f59e0b"
-        viewBox="0 0 24 24"
-      >
-        <path d="M12 2.25a.75.75 0 01.75.75v2.25a.75.75 0 01-1.5 0V3a.75.75 0 01.75-.75zM7.5 12a4.5 4.5 0 119 0 4.5 4.5 0 01-9 0zM18.894 6.166a.75.75 0 00-1.06-1.06l-1.591 1.59a.75.75 0 101.06 1.061l1.591-1.59zM21.75 12a.75.75 0 01-.75.75h-2.25a.75.75 0 010-1.5H21a.75.75 0 01.75.75zM17.834 18.894a.75.75 0 001.06-1.06l-1.59-1.591a.75.75 0 10-1.061 1.06l1.59 1.591zM12 18a.75.75 0 01.75.75V21a.75.75 0 01-1.5 0v-2.25A.75.75 0 0112 18zM7.758 17.303a.75.75 0 00-1.061-1.06l-1.591 1.59a.75.75 0 001.06 1.061l1.591-1.59zM6 12a.75.75 0 01-.75.75H3a.75.75 0 010-1.5h2.25A.75.75 0 016 12zM6.697 7.757a.75.75 0 001.06-1.06l-1.59-1.591a.75.75 0 00-1.061 1.06l1.59 1.591z" />
-      </svg>
-
-      {/* Moon Icon */}
-      <svg
+      />
+      <IconMoon
+        aria-hidden="true"
+        stroke={1.9}
         className={`
-          ${iconSizeClasses[size]}
-          absolute top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2
-          transition-all duration-300 ease-in-out
-          ${theme === 'light' ? 'opacity-0 -rotate-90 scale-0' : 'opacity-100 rotate-0 scale-100'}
+          ${iconSizeClasses[size] || iconSizeClasses.md}
+          absolute text-violet-400
+          transition-[transform,opacity] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)]
+          ${!mounted || theme === 'light' ? 'opacity-0 scale-90 -rotate-45' : 'opacity-100 scale-100 rotate-0'}
         `}
-        fill="#60a5fa"
-        viewBox="0 0 24 24"
-      >
-        <path d="M9.528 1.718a.75.75 0 01.162.819A8.97 8.97 0 009 6a9 9 0 009 9 8.97 8.97 0 003.463-.69.75.75 0 01.981.98 10.503 10.503 0 01-9.694 6.46c-5.799 0-10.5-4.701-10.5-10.5 0-4.368 2.667-8.112 6.46-9.694a.75.75 0 01.818.162z" />
-      </svg>
+      />
     </button>
   );
 };

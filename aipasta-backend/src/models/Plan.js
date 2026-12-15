@@ -107,19 +107,28 @@ planSchema.statics.getByModelType = function(modelType) {
 
 // Instance method to check if user can access this plan's models
 planSchema.methods.canAccessModel = function(modelType) {
-  return this.limitations.allowedModelTypes.includes(modelType) || 
-         this.modelType === 'premium'; // Premium plans can access all
+  if (this.limitations && Array.isArray(this.limitations.allowedModelTypes) && this.limitations.allowedModelTypes.includes(modelType)) {
+    return true;
+  }
+  if (this.modelType === 'enterprise') return true;
+  if (this.modelType === 'premium') return ['free', 'paid', 'premium'].includes(modelType);
+  if (this.modelType === 'paid' || this.modelType === 'hybrid') return ['free', 'paid'].includes(modelType);
+  return modelType === 'free';
 };
 
 // Pre-save middleware
 planSchema.pre('save', function(next) {
-  // Ensure plan has appropriate allowed model types
-  if (this.modelType === 'free') {
-    this.limitations.allowedModelTypes = ['free'];
-  } else if (this.modelType === 'paid') {
-    this.limitations.allowedModelTypes = ['free', 'paid'];
-  } else if (this.modelType === 'premium') {
-    this.limitations.allowedModelTypes = ['free', 'paid', 'premium'];
+  this.limitations = this.limitations || {};
+  if (!Array.isArray(this.limitations.allowedModelTypes) || this.limitations.allowedModelTypes.length === 0) {
+    if (this.modelType === 'free') {
+      this.limitations.allowedModelTypes = ['free'];
+    } else if (this.modelType === 'paid' || this.modelType === 'hybrid') {
+      this.limitations.allowedModelTypes = ['free', 'paid'];
+    } else if (this.modelType === 'premium') {
+      this.limitations.allowedModelTypes = ['free', 'paid', 'premium'];
+    } else if (this.modelType === 'enterprise') {
+      this.limitations.allowedModelTypes = ['free', 'paid', 'premium', 'enterprise'];
+    }
   }
   next();
 });

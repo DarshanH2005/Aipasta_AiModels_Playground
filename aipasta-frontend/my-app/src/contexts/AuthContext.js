@@ -1,7 +1,19 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import { logAuthError } from '../lib/error-logger';
+import { clearChatSessionsCache } from '../lib/api-client';
+
+const API_BASE =
+  process.env.NEXT_PUBLIC_API_URL ||
+  (typeof window !== 'undefined' && window.location.hostname === 'localhost'
+    ? 'http://localhost:5000'
+    : '');
 
 const AuthContext = createContext();
+
+const extractUserBalance = (userObj) => {
+  if (!userObj || typeof userObj !== 'object') return 0;
+  return userObj.tokens?.balance ?? userObj.credits ?? 0;
+};
 
 // Local safe parse helper for client-side fetch responses
 async function safeParseResponse(response) {
@@ -9,13 +21,25 @@ async function safeParseResponse(response) {
     const text = await response.text();
     const contentType = response.headers.get('content-type') || '';
     if (contentType.toLowerCase().includes('application/json')) {
-      try { return JSON.parse(text); } catch (e) { return { __nonJson: true, text }; }
+      try {
+        return JSON.parse(text);
+      } catch {
+        return { __nonJson: true, text };
+      }
     }
     const trimmed = (text || '').trim();
-    if (trimmed.startsWith('<!DOCTYPE') || trimmed.toLowerCase().startsWith('<html') || trimmed.startsWith('<div')) {
+    if (
+      trimmed.startsWith('<!DOCTYPE') ||
+      trimmed.toLowerCase().startsWith('<html') ||
+      trimmed.startsWith('<div')
+    ) {
       return { __nonJson: true, html: true, text };
     }
-    try { return JSON.parse(text); } catch (e) { return { __nonJson: true, text }; }
+    try {
+      return JSON.parse(text);
+    } catch {
+      return { __nonJson: true, text };
+    }
   } catch (err) {
     return { __nonJson: true, text: String(err) };
   }
@@ -34,16 +58,15 @@ export const AuthProvider = ({ children }) => {
   const [loading, setLoading] = useState(true);
   const [credits, setCredits] = useState(0);
 
-  const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:5000';
-
   // Get auth headers with token
-  const getAuthHeaders = () => {
-    const token = typeof window !== 'undefined' ? localStorage.getItem('authToken') : null;
+  const getAuthHeaders = useCallback(() => {
+    const token =
+      typeof window !== 'undefined' ? localStorage.getItem('authToken') : null;
     return {
       'Content-Type': 'application/json',
-      ...(token && { 'Authorization': `Bearer ${token}` })
+      ...(token && { Authorization: `Bearer ${token}` }),
     };
-  };
+  }, []);
 
   // Login function
   const login = async (email, password) => {
@@ -51,147 +74,69 @@ export const AuthProvider = ({ children }) => {
       const response = await fetch(`${API_BASE}/api/auth/login`, {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json'
+          'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ email, password })
+        body: JSON.stringify({ email, password }),
       });
 
-  const data = await safeParseResponse(response);
+      const data = await safeParseResponse(response);
 
       if (!response.ok) {
-        // Handle specific error cases
         if (response.status === 429) {
-          console.error('Login rate limited:', data.message || 'Too many requests');
-          return { success: false, error: 'Server is temporarily busy. Please try again in a few minutes.' };
+          return {
+            success: false,
+            error: 'Server is temporarily busy. Please try again in a few minutes.',
+          };
         }
-        
-        // Don't throw error, just return error response
-        console.error('Login failed:', data.message || 'Login failed');
-        return { success: false, error: data.message || 'Login failed' };
+
+        return { success: false, error: data?.message || 'Login failed' };
       }
 
-      // Store token
-      localStorage.setItem('authToken', data.token);
-      setUser(data.data.user);
-      // Check both credits and tokens.balance for backward compatibility
-      setCredits(data.data.user.credits || data.data.user.tokens?.balance || 0);
+      const token = data?.token;
+      const loggedInUser = data?.data?.user;
+      if (!token || !loggedInUser) {
+        return {
+          success: false,
+          error: data?.message || 'Invalid response received from authentication server.',
+        };
+      }
 
-      return { success: true, user: data.data.user };
+      localStorage.setItem('authToken', token);
+      setUser(loggedInUser);
+      setCredits(extractUserBalance(loggedInUser));
+
+      return { success: true, user: loggedInUser };
     } catch (error) {
       await logAuthError('login', error, { email });
       console.error('Login error:', error);
-      
-      // Handle specific network errors
-      if (error.name === 'TypeError' && error.message.includes('fetch')) {
-        return { success: false, error: 'Unable to connect to server. Please check your connection and try again.' };
-      } else if (error.message.includes('NetworkError') || error.message.includes('Failed to fetch')) {
-        return { success: false, error: 'Network error. Please check your internet connection.' };
+
+      if (error?.name === 'TypeError' && error?.message?.includes('fetch')) {
+        return {
+          success: false,
+          error: 'Unable to connect to server. Please check your connection and try again.',
+        };
       }
-      
-      return { success: false, error: error.message || 'Network error occurred' };
+      if (
+        error?.message?.includes('NetworkError') ||
+        error?.message?.includes('Failed to fetch')
+      ) {
+        return {
+          success: false,
+          error: 'Network error. Please check your internet connection.',
+        };
+      }
+
+      return { success: false, error: error?.message || 'Network error occurred' };
     }
   };
 
-  // Accept a JWT token and user object from external providers (e.g., Google)
-  const loginWithToken = async (token, userObj) => {
-    try {
-      if (!token) return { success: false, error: 'No token provided' };
-      localStorage.setItem('authToken', token);
-      if (userObj) {
-        setUser(userObj);
-        setCredits(userObj.credits || userObj.tokens?.balance || 0);
-      } else {
-        // If no user object provided, attempt to fetch current user
-        await getCurrentUser();
-      }
-      return { success: true };
-    } catch (err) {
-      console.error('loginWithToken error:', err);
-      return { success: false, error: err.message || 'Failed to set token' };
-    }
-  };
-
-  // Register function
-  const register = async (name, email, password) => {
-    try {
-      const response = await fetch(`${API_BASE}/api/auth/register`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ name, email, password })
-      });
-
-  const data = await safeParseResponse(response);
-
-      if (!response.ok) {
-        // Handle specific error cases
-        if (response.status === 429) {
-          console.error('Registration rate limited:', data.message || 'Too many requests');
-          return { success: false, error: 'Server is temporarily busy. Please try again in a few minutes.' };
-        }
-        
-        // Don't throw error, just return error response
-        console.error('Registration failed:', data.message || 'Registration failed');
-        return { success: false, error: data.message || 'Registration failed' };
-      }
-
-      // Store token
-      localStorage.setItem('authToken', data.token);
-      setUser(data.data.user);
-      // Check both credits and tokens.balance for backward compatibility
-      setCredits(data.data.user.credits || data.data.user.tokens?.balance || 0);
-
-      return { success: true, user: data.data.user };
-    } catch (error) {
-      console.error('Registration error:', error);
-      
-      // Handle specific network errors
-      if (error.name === 'TypeError' && error.message.includes('fetch')) {
-        return { success: false, error: 'Unable to connect to server. Please check your connection and try again.' };
-      } else if (error.message.includes('NetworkError') || error.message.includes('Failed to fetch')) {
-        return { success: false, error: 'Network error. Please check your internet connection.' };
-      }
-      
-      return { success: false, error: error.message || 'Network error occurred' };
-    }
-  };
-
-
-
-  // Logout function
-  const logout = async () => {
-    try {
-      await fetch(`${API_BASE}/api/auth/logout`, {
-        method: 'POST',
-        headers: getAuthHeaders()
-      });
-    } catch (error) {
-      console.error('Logout error:', error);
-    } finally {
-      // Clear all user-related localStorage data
-      localStorage.removeItem('authToken');
-      localStorage.removeItem('aipasta-wallet');
-      localStorage.removeItem('modelFavoriteGroups');
-      
-      // Clear session storage as well
-      if (typeof window !== 'undefined' && window.sessionStorage) {
-        sessionStorage.clear();
-      }
-      
-      // Reset all state
-      setUser(null);
-      setCredits(0);
-      
-      // Force a page reload to clear any cached data
-      if (typeof window !== 'undefined') {
-        window.location.href = '/';
-      }
-    }
-  };
-
-  // Get current user
+  // Get current user (only clears authToken on explicit 401/403 rejection, never on network errors)
   const getCurrentUser = useCallback(async () => {
+    if (typeof window === 'undefined') {
+      setLoading(false);
+      return;
+    }
+
     const token = localStorage.getItem('authToken');
     if (!token) {
       setLoading(false);
@@ -201,40 +146,147 @@ export const AuthProvider = ({ children }) => {
     try {
       const response = await fetch(`${API_BASE}/api/auth/me`, {
         method: 'GET',
-        headers: getAuthHeaders()
+        headers: getAuthHeaders(),
       });
 
       if (response.ok) {
         const data = await safeParseResponse(response);
-        console.log('🔍 Full API Response Structure:', data);
-        console.log('🔍 User Object:', data.data?.user);
-        
-        setUser(data.data.user);
-        // Check both credits and tokens.balance for backward compatibility
-        const userCredits = data.data.user.credits || data.data.user.tokens?.balance || 0;
-        console.log('🔍 Auth Debug - User credits/tokens:', {
-          credits: data.data.user.credits,
-          tokensBalance: data.data.user.tokens?.balance,
-          tokensObject: data.data.user.tokens,
-          finalCredits: userCredits
-        });
-        console.log('🔍 Setting frontend credits to:', userCredits);
-        setCredits(userCredits);
-      } else {
-        // Token might be invalid
+        const currentUser = data?.data?.user;
+        if (currentUser) {
+          setUser(currentUser);
+          setCredits(extractUserBalance(currentUser));
+        }
+      } else if (response.status === 401 || response.status === 403) {
         localStorage.removeItem('authToken');
         setUser(null);
         setCredits(0);
+      } else {
+        console.warn('getCurrentUser returned non-auth error:', response.status);
       }
     } catch (error) {
-      console.error('Get current user error:', error);
-      localStorage.removeItem('authToken');
-      setUser(null);
-      setCredits(0);
+      console.error('Get current user error (preserving token on network failure):', error);
     } finally {
       setLoading(false);
     }
-  }, [API_BASE]);
+  }, [getAuthHeaders]);
+
+  // Accept a JWT token and user object from external providers (e.g., Google)
+  const loginWithToken = async (token, userObj) => {
+    try {
+      if (!token) return { success: false, error: 'No token provided' };
+      localStorage.setItem('authToken', token);
+      if (userObj) {
+        setUser(userObj);
+        setCredits(extractUserBalance(userObj));
+      } else {
+        await getCurrentUser();
+      }
+      return { success: true };
+    } catch (err) {
+      console.error('loginWithToken error:', err);
+      return { success: false, error: err?.message || 'Failed to set token' };
+    }
+  };
+
+  // Register function
+  const register = async (name, email, password) => {
+    try {
+      const response = await fetch(`${API_BASE}/api/auth/register`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ name, email, password }),
+      });
+
+      const data = await safeParseResponse(response);
+
+      if (!response.ok) {
+        if (response.status === 429) {
+          return {
+            success: false,
+            error: 'Server is temporarily busy. Please try again in a few minutes.',
+          };
+        }
+
+        return { success: false, error: data?.message || 'Registration failed' };
+      }
+
+      const token = data?.token;
+      const registeredUser = data?.data?.user;
+      if (!token || !registeredUser) {
+        return {
+          success: false,
+          error: data?.message || 'Invalid response received from registration server.',
+        };
+      }
+
+      localStorage.setItem('authToken', token);
+      setUser(registeredUser);
+      setCredits(extractUserBalance(registeredUser));
+
+      return { success: true, user: registeredUser };
+    } catch (error) {
+      console.error('Registration error:', error);
+
+      if (error?.name === 'TypeError' && error?.message?.includes('fetch')) {
+        return {
+          success: false,
+          error: 'Unable to connect to server. Please check your connection and try again.',
+        };
+      }
+      if (
+        error?.message?.includes('NetworkError') ||
+        error?.message?.includes('Failed to fetch')
+      ) {
+        return {
+          success: false,
+          error: 'Network error. Please check your internet connection.',
+        };
+      }
+
+      return { success: false, error: error?.message || 'Network error occurred' };
+    }
+  };
+
+  // Logout function
+  const logout = async () => {
+    try {
+      await fetch(`${API_BASE}/api/auth/logout`, {
+        method: 'POST',
+        headers: getAuthHeaders(),
+      });
+    } catch (error) {
+      console.error('Logout error:', error);
+    } finally {
+      if (typeof window !== 'undefined') {
+        try {
+          localStorage.removeItem('authToken');
+          localStorage.removeItem('ai_pasta_wallet');
+          localStorage.removeItem('aipasta-wallet');
+          localStorage.removeItem('modelFavoriteGroups');
+        } catch (storageErr) {
+          console.warn('Failed to clear localStorage on logout:', storageErr);
+        }
+
+        if (window.sessionStorage) {
+          try {
+            sessionStorage.clear();
+          } catch {
+            // Ignore storage errors
+          }
+        }
+      }
+
+      clearChatSessionsCache();
+      setUser(null);
+      setCredits(0);
+
+      if (typeof window !== 'undefined') {
+        window.location.href = '/';
+      }
+    }
+  };
 
   // Deduct credits
   const deductCredits = async (amount) => {
@@ -242,25 +294,28 @@ export const AuthProvider = ({ children }) => {
       const response = await fetch(`${API_BASE}/api/auth/deduct-credits`, {
         method: 'POST',
         headers: getAuthHeaders(),
-        body: JSON.stringify({ amount })
+        body: JSON.stringify({ amount }),
       });
 
-  const data = await safeParseResponse(response);
+      const data = await safeParseResponse(response);
 
       if (!response.ok) {
-        // Handle different types of errors more gracefully
-        if (response.status === 403 && data.message?.includes('Insufficient credits')) {
-          console.log('Insufficient credits for deduction:', data.message);
-          return { success: false, error: 'Insufficient credits', type: 'INSUFFICIENT_CREDITS' };
+        if (response.status === 403 && data?.message?.includes('Insufficient credits')) {
+          return {
+            success: false,
+            error: 'Insufficient credits',
+            type: 'INSUFFICIENT_CREDITS',
+          };
         }
-        return { success: false, error: data.message || 'Failed to deduct credits' };
+        return { success: false, error: data?.message || 'Failed to deduct credits' };
       }
 
-      setCredits(data.data.creditsRemaining);
-      return { success: true, creditsRemaining: data.data.creditsRemaining };
+      const remaining = data?.data?.creditsRemaining ?? 0;
+      setCredits(remaining);
+      return { success: true, creditsRemaining: remaining };
     } catch (error) {
       console.error('Deduct credits error:', error);
-      return { success: false, error: error.message };
+      return { success: false, error: error?.message || 'Failed to deduct credits' };
     }
   };
 
@@ -269,14 +324,15 @@ export const AuthProvider = ({ children }) => {
     try {
       const response = await fetch(`${API_BASE}/api/auth/credits`, {
         method: 'GET',
-        headers: getAuthHeaders()
+        headers: getAuthHeaders(),
       });
 
-  const data = await safeParseResponse(response);
+      const data = await safeParseResponse(response);
 
-      if (response.ok) {
-        setCredits(data.data.credits);
-        return data.data.credits;
+      if (response.ok && data?.data?.credits !== undefined) {
+        const fetchedCredits = data.data.credits ?? 0;
+        setCredits(fetchedCredits);
+        return fetchedCredits;
       }
     } catch (error) {
       console.error('Get credits error:', error);
@@ -286,7 +342,7 @@ export const AuthProvider = ({ children }) => {
 
   // Update credits (for when we get updated credits from API responses)
   const updateCredits = (newCredits) => {
-    setCredits(newCredits);
+    setCredits(newCredits ?? 0);
   };
 
   // Load user on app start
@@ -297,37 +353,54 @@ export const AuthProvider = ({ children }) => {
   // Listen for global user updates from API calls (e.g., after chat responses)
   useEffect(() => {
     const handler = (e) => {
-      // Accept multiple payload shapes for robustness:
-      // - detail is the user object
-      // - detail = { user }
-      // - detail = { data: { user } }
-      // If none match, attempt a full refresh from server.
       const detail = e?.detail;
       let updatedUser = null;
 
-      if (!detail) {
+      if (!detail || typeof detail !== 'object') {
         updatedUser = null;
-      } else if (detail && typeof detail === 'object' && ('_id' in detail || 'email' in detail)) {
-        // Likely the user object itself
+      } else if ('_id' in detail || 'email' in detail) {
         updatedUser = detail;
-      } else if (detail && typeof detail === 'object' && (detail.tokens || detail.credits)) {
-        // Minimal snapshot from server (tokens or credits only)
+      } else if ('credits' in detail || 'tokens' in detail) {
         updatedUser = detail;
-      } else if (detail && typeof detail === 'object' && detail.user) {
+      } else if (detail.user && typeof detail.user === 'object') {
         updatedUser = detail.user;
-      } else if (detail && typeof detail === 'object' && detail.data && detail.data.user) {
+      } else if (detail.data?.user && typeof detail.data.user === 'object') {
         updatedUser = detail.data.user;
       }
 
       if (updatedUser) {
         try {
-          setUser(prev => ({ ...prev, ...updatedUser }));
-          setCredits(updatedUser.credits ?? updatedUser.tokens?.balance ?? credits);
+          setUser((prev) => {
+            if (!prev) {
+              return '_id' in updatedUser || 'email' in updatedUser ? updatedUser : null;
+            }
+            const mergedTokens = {
+              ...(prev.tokens || {}),
+              ...(updatedUser.tokens && typeof updatedUser.tokens === 'object'
+                ? updatedUser.tokens
+                : {}),
+            };
+            return {
+              ...prev,
+              ...updatedUser,
+              tokens: mergedTokens,
+            };
+          });
+
+          const hasTokensBalance =
+            updatedUser.tokens &&
+            typeof updatedUser.tokens === 'object' &&
+            'balance' in updatedUser.tokens;
+
+          if (hasTokensBalance) {
+            setCredits(updatedUser.tokens.balance ?? 0);
+          } else if ('credits' in updatedUser) {
+            setCredits(updatedUser.credits ?? 0);
+          }
         } catch (err) {
           console.warn('Failed to apply global user update:', err);
         }
       } else {
-        // As a last resort try to refresh the current user from the server
         try {
           getCurrentUser();
         } catch (err) {
@@ -345,7 +418,7 @@ export const AuthProvider = ({ children }) => {
         window.removeEventListener('aiPasta:userUpdated', handler);
       }
     };
-  }, [credits, getCurrentUser]);
+  }, [getCurrentUser]);
 
   const value = {
     user,
@@ -358,15 +431,11 @@ export const AuthProvider = ({ children }) => {
     deductCredits,
     getCredits,
     updateCredits,
-    refreshUser: getCurrentUser, // Add function to manually refresh user data
-    isAuthenticated: !!user
+    refreshUser: getCurrentUser,
+    isAuthenticated: !!user,
   };
 
-  return (
-    <AuthContext.Provider value={value}>
-      {children}
-    </AuthContext.Provider>
-  );
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 };
 
 export default AuthProvider;

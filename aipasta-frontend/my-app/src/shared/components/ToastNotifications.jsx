@@ -1,9 +1,17 @@
-import React, { useState, useCallback, useMemo, useEffect } from 'react';
+import React, { useState, useCallback, useMemo, useRef, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { IconX, IconCheck, IconExclamationCircle, IconInfoCircle, IconAlertTriangle } from '@tabler/icons-react';
+import {
+  IconX,
+  IconCheck,
+  IconExclamationCircle,
+  IconInfoCircle,
+  IconAlertTriangle,
+} from '@tabler/icons-react';
 
-// Toast context and provider
-const ToastContext = React.createContext();
+const ToastContext = React.createContext(null);
+
+const EASE_OUT = [0.23, 1, 0.32, 1];
+const MAX_TOASTS = 5;
 
 export const useToast = () => {
   const context = React.useContext(ToastContext);
@@ -15,51 +23,107 @@ export const useToast = () => {
 
 export const ToastProvider = ({ children }) => {
   const [toasts, setToasts] = useState([]);
+  const timeoutsRef = useRef(new Map());
 
-  const removeToast = useCallback((id) => {
-    setToasts(prev => prev.filter(toast => toast.id !== id));
+  const clearTimer = useCallback((id) => {
+    const timer = timeoutsRef.current.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      timeoutsRef.current.delete(id);
+    }
   }, []);
 
-  const addToast = useCallback((message, type = 'info', duration = 5000) => {
-    const id = Date.now() + Math.random();
-    const toast = {
-      id,
-      message,
-      type, // success, error, warning, info
-      duration,
-      timestamp: Date.now()
-    };
+  const removeToast = useCallback(
+    (id) => {
+      clearTimer(id);
+      setToasts((prev) => prev.filter((toast) => toast.id !== id));
+    },
+    [clearTimer]
+  );
 
-    setToasts(prev => [...prev, toast]);
+  const addToast = useCallback(
+    (message, type = 'info', optsOrDuration = 5000) => {
+      const isOptionsObj = optsOrDuration !== null && typeof optsOrDuration === 'object';
+      const duration = isOptionsObj
+        ? typeof optsOrDuration.duration === 'number'
+          ? optsOrDuration.duration
+          : 5000
+        : typeof optsOrDuration === 'number'
+          ? optsOrDuration
+          : 5000;
+      const description = isOptionsObj ? optsOrDuration.description : undefined;
 
-    // Auto-remove toast after duration
-    if (duration > 0) {
-      const timeoutId = setTimeout(() => {
-        removeToast(id);
-      }, duration);
-      
-      // Store timeout ID to prevent memory leaks
-      return () => clearTimeout(timeoutId);
-    }
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+      const newToast = {
+        id,
+        message,
+        description,
+        type,
+        duration,
+        timestamp: Date.now(),
+      };
 
-    return id;
-  }, [removeToast]);
+      setToasts((prev) => {
+        const trimmed = prev.length >= MAX_TOASTS ? prev.slice(-(MAX_TOASTS - 1)) : prev;
+        return [...trimmed, newToast];
+      });
+
+      if (duration > 0) {
+        const timeoutId = setTimeout(() => {
+          removeToast(id);
+        }, duration);
+        timeoutsRef.current.set(id, timeoutId);
+      }
+
+      return id;
+    },
+    [removeToast]
+  );
 
   const clearAllToasts = useCallback(() => {
+    timeoutsRef.current.forEach((timer) => clearTimeout(timer));
+    timeoutsRef.current.clear();
     setToasts([]);
   }, []);
 
-  // Memoize the context value to prevent unnecessary re-renders
-  const contextValue = useMemo(() => ({
-    toasts, 
-    addToast, 
-    removeToast, 
-    clearAllToasts,
-    success: (message, duration) => addToast(message, 'success', duration),
-    error: (message, duration) => addToast(message, 'error', duration),
-    warning: (message, duration) => addToast(message, 'warning', duration),
-    info: (message, duration) => addToast(message, 'info', duration),
-  }), [toasts, addToast, removeToast, clearAllToasts]);
+  useEffect(() => {
+    const timers = timeoutsRef.current;
+    return () => {
+      timers.forEach((timer) => clearTimeout(timer));
+      timers.clear();
+    };
+  }, []);
+
+  const success = useCallback(
+    (message, optsOrDuration) => addToast(message, 'success', optsOrDuration),
+    [addToast]
+  );
+  const error = useCallback(
+    (message, optsOrDuration) => addToast(message, 'error', optsOrDuration),
+    [addToast]
+  );
+  const warning = useCallback(
+    (message, optsOrDuration) => addToast(message, 'warning', optsOrDuration),
+    [addToast]
+  );
+  const info = useCallback(
+    (message, optsOrDuration) => addToast(message, 'info', optsOrDuration),
+    [addToast]
+  );
+
+  // Keep contextValue referentially stable (never include `toasts` in dependencies)
+  const contextValue = useMemo(
+    () => ({
+      addToast,
+      removeToast,
+      clearAllToasts,
+      success,
+      error,
+      warning,
+      info,
+    }),
+    [addToast, removeToast, clearAllToasts, success, error, warning, info]
+  );
 
   return (
     <ToastContext.Provider value={contextValue}>
@@ -69,157 +133,114 @@ export const ToastProvider = ({ children }) => {
   );
 };
 
-// Enhanced toast component with premium animations
+const TOAST_STYLES = {
+  success: {
+    container:
+      'bg-white/95 dark:bg-zinc-900/95 border-emerald-200/80 dark:border-emerald-500/30 text-slate-900 dark:text-zinc-100',
+    iconWrap: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
+    progress: 'bg-emerald-500',
+    Icon: IconCheck,
+  },
+  error: {
+    container:
+      'bg-white/95 dark:bg-zinc-900/95 border-rose-200/80 dark:border-rose-500/30 text-slate-900 dark:text-zinc-100',
+    iconWrap: 'bg-rose-500/10 text-rose-600 dark:text-rose-400',
+    progress: 'bg-rose-500',
+    Icon: IconExclamationCircle,
+  },
+  warning: {
+    container:
+      'bg-white/95 dark:bg-zinc-900/95 border-amber-200/80 dark:border-amber-500/30 text-slate-900 dark:text-zinc-100',
+    iconWrap: 'bg-amber-500/10 text-amber-600 dark:text-amber-400',
+    progress: 'bg-amber-500',
+    Icon: IconAlertTriangle,
+  },
+  info: {
+    container:
+      'bg-white/95 dark:bg-zinc-900/95 border-slate-200/90 dark:border-zinc-700/80 text-slate-900 dark:text-zinc-100',
+    iconWrap: 'bg-violet-500/10 text-violet-600 dark:text-violet-400',
+    progress: 'bg-violet-500',
+    Icon: IconInfoCircle,
+  },
+};
+
 const Toast = ({ toast, onRemove }) => {
-  const [progress, setProgress] = useState(100);
-
-  useEffect(() => {
-    if (toast.duration > 0) {
-      const startTime = Date.now();
-      const interval = setInterval(() => {
-        const elapsed = Date.now() - startTime;
-        const remaining = Math.max(0, 100 - (elapsed / toast.duration) * 100);
-        setProgress(remaining);
-        
-        if (remaining === 0) {
-          clearInterval(interval);
-        }
-      }, 16); // 60fps updates
-
-      return () => clearInterval(interval);
-    }
-  }, [toast.duration]);
-
-  const getIcon = () => {
-    const iconProps = "w-5 h-5 flex-shrink-0";
-    switch (toast.type) {
-      case 'success':
-        return (
-          <motion.div
-            initial={{ scale: 0, rotate: -180 }}
-            animate={{ scale: 1, rotate: 0 }}
-            transition={{ type: "spring", stiffness: 200 }}
-          >
-            <IconCheck className={`${iconProps} text-green-500`} />
-          </motion.div>
-        );
-      case 'error':
-        return (
-          <motion.div
-            initial={{ scale: 0 }}
-            animate={{ scale: 1 }}
-            transition={{ type: "spring", stiffness: 200 }}
-          >
-            <IconExclamationCircle className={`${iconProps} text-red-500`} />
-          </motion.div>
-        );
-      case 'warning':
-        return (
-          <motion.div
-            initial={{ scale: 0, rotate: 45 }}
-            animate={{ scale: 1, rotate: 0 }}
-            transition={{ type: "spring", stiffness: 200 }}
-          >
-            <IconAlertTriangle className={`${iconProps} text-yellow-500`} />
-          </motion.div>
-        );
-      default:
-        return (
-          <motion.div
-            initial={{ scale: 0 }}
-            animate={{ scale: 1 }}
-            transition={{ type: "spring", stiffness: 200 }}
-          >
-            <IconInfoCircle className={`${iconProps} text-blue-500`} />
-          </motion.div>
-        );
-    }
-  };
-
-  const getStyles = () => {
-    switch (toast.type) {
-      case 'success':
-        return 'bg-green-50/90 dark:bg-green-900/30 border-green-200/50 dark:border-green-800/50 text-green-800 dark:text-green-200';
-      case 'error':
-        return 'bg-red-50/90 dark:bg-red-900/30 border-red-200/50 dark:border-red-800/50 text-red-800 dark:text-red-200';
-      case 'warning':
-        return 'bg-yellow-50/90 dark:bg-yellow-900/30 border-yellow-200/50 dark:border-yellow-800/50 text-yellow-800 dark:text-yellow-200';
-      default:
-        return 'bg-blue-50/90 dark:bg-blue-900/30 border-blue-200/50 dark:border-blue-800/50 text-blue-800 dark:text-blue-200';
-    }
-  };
-
-  const getProgressColor = () => {
-    switch (toast.type) {
-      case 'success':
-        return 'bg-green-500';
-      case 'error':
-        return 'bg-red-500';
-      case 'warning':
-        return 'bg-yellow-500';
-      default:
-        return 'bg-blue-500';
-    }
-  };
+  const variant = TOAST_STYLES[toast.type] || TOAST_STYLES.info;
+  const Icon = variant.Icon;
 
   return (
     <motion.div
-      layout
-      initial={{ opacity: 0, y: 50, scale: 0.95 }}
+      initial={{ opacity: 0, y: 12, scale: 0.96 }}
       animate={{ opacity: 1, y: 0, scale: 1 }}
-      exit={{ opacity: 0, y: -50, scale: 0.95 }}
-      transition={{ duration: 0.3, ease: "easeOut" }}
+      exit={{ opacity: 0, y: -8, scale: 0.96 }}
+      transition={{ duration: 0.22, ease: EASE_OUT }}
       className={`
-      ${getStyles()}
-      border rounded-2xl p-4 shadow-2xl backdrop-blur-xl
-      max-w-sm w-full mx-auto relative overflow-hidden
-      hover:shadow-3xl transition-shadow duration-300
-    `}>
-      {/* Progress bar */}
+        ${variant.container}
+        pointer-events-auto relative overflow-hidden
+        w-full max-w-sm rounded-2xl border p-3.5
+        shadow-xl shadow-black/10 dark:shadow-black/40 backdrop-blur-xl
+      `}
+    >
       {toast.duration > 0 && (
-        <div className="absolute bottom-0 left-0 right-0 h-1 bg-black/10 dark:bg-white/10">
-          <motion.div
-            className={`h-full ${getProgressColor()}`}
-            initial={{ width: "100%" }}
-            animate={{ width: `${progress}%` }}
-            transition={{ duration: 0.1, ease: "linear" }}
+        <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-slate-900/5 dark:bg-white/10">
+          <div
+            className={`h-full w-full toast-progress-bar ${variant.progress}`}
+            style={{ animationDuration: `${toast.duration}ms` }}
           />
         </div>
       )}
-      
+
       <div className="flex items-start gap-3">
-        {getIcon()}
-        <div className="flex-1 min-w-0">
-          <motion.p 
-            className="text-sm font-medium leading-relaxed"
-            initial={{ opacity: 0, x: -10 }}
-            animate={{ opacity: 1, x: 0 }}
-            transition={{ delay: 0.1 }}
-          >
-            {toast.message}
-          </motion.p>
-        </div>
-        <motion.button
-          onClick={() => onRemove(toast.id)}
-          className="flex-shrink-0 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 transition-colors rounded-lg p-1 hover:bg-black/5 dark:hover:bg-white/5"
-          whileHover={{ scale: 1.1 }}
-          whileTap={{ scale: 0.9 }}
-          initial={{ opacity: 0, rotate: 90 }}
-          animate={{ opacity: 1, rotate: 0 }}
-          transition={{ delay: 0.2 }}
+        <motion.div
+          initial={{ scale: 0.9, opacity: 0 }}
+          animate={{ scale: 1, opacity: 1 }}
+          transition={{ duration: 0.16, ease: EASE_OUT }}
+          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${variant.iconWrap}`}
         >
-          <IconX className="w-4 h-4" />
-        </motion.button>
+          <Icon className="h-4 w-4" aria-hidden="true" />
+        </motion.div>
+
+        <div className="min-w-0 flex-1 pt-0.5">
+          <p className="text-sm font-medium leading-snug break-words">
+            {toast.message}
+          </p>
+          {toast.description && (
+            <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-zinc-400 break-words">
+              {toast.description}
+            </p>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => onRemove(toast.id)}
+          aria-label="Dismiss notification"
+          className="
+            inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg
+            text-slate-400 dark:text-zinc-500
+            hover:bg-slate-100 dark:hover:bg-zinc-800
+            hover:text-slate-700 dark:hover:text-zinc-200
+            active:scale-[0.97]
+            transition-[transform,background-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]
+            focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500
+          "
+        >
+          <IconX className="h-4 w-4" aria-hidden="true" />
+        </button>
       </div>
     </motion.div>
   );
 };
 
-// Enhanced toast container
 const ToastContainer = ({ toasts, onRemove }) => {
   return (
-    <div className="fixed top-4 right-4 z-50 space-y-2 max-h-screen overflow-hidden">
-      <AnimatePresence mode="popLayout">
+    <div
+      role="status"
+      aria-live="polite"
+      aria-atomic="false"
+      className="pointer-events-none fixed top-4 right-4 z-[90] flex w-[calc(100vw-2rem)] max-w-sm flex-col gap-2"
+    >
+      <AnimatePresence initial={false}>
         {toasts.map((toast) => (
           <Toast key={toast.id} toast={toast} onRemove={onRemove} />
         ))}
@@ -227,7 +248,5 @@ const ToastContainer = ({ toasts, onRemove }) => {
     </div>
   );
 };
-
-// Export enhanced toast provider as default
 
 export default ToastProvider;

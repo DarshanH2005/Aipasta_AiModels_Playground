@@ -110,7 +110,7 @@ const MultimodalInput = ({
       (!selectedModel.capabilities.image && !selectedModel.capabilities.audio && !selectedModel.capabilities.video)) {
     return (
       <div className="text-xs text-neutral-400 dark:text-neutral-500 p-2 text-center">
-        Current model doesn't support file attachments
+        Current model doesn&apos;t support file attachments
       </div>
     );
   }

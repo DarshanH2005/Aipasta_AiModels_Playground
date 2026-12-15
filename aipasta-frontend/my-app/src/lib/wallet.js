@@ -1,52 +1,70 @@
 // Tokenized Wallet Management System
-// Client-side demo wallet using integer model-tokens instead of currency
+// Client-side wallet helper using integer model-tokens and per-token USD pricing
 
 const WALLET_STORAGE_KEY = 'ai_pasta_wallet';
-// Default token allocation for new users
-const INITIAL_TOKENS = 10000; // 10k tokens free on new accounts
+const INITIAL_TOKENS = 10000;
 
 // Token value assumption (used to convert currency model pricing -> tokens)
 // Assumption: 1 token == $0.001 USD => $1 == 1000 tokens
-// This is an inferred reasonable default; adjust if you have a different token value.
 const TOKEN_VALUE_USD = 0.001;
 
-// Wallet data structure (token-centric)
-const defaultWalletState = {
+const createDefaultWalletState = () => ({
   tokens: INITIAL_TOKENS,
   totalTokensSpent: 0,
   totalRequests: 0,
   transactions: [],
-  lastUpdated: new Date().toISOString()
-};
+  lastUpdated: new Date().toISOString(),
+});
 
 // Transaction types
 export const TRANSACTION_TYPES = {
   DEDUCT: 'deduct',
   REFUND: 'refund',
-  TOPUP: 'topup'
+  TOPUP: 'topup',
 };
+
+const hasLocalStorage = () =>
+  typeof window !== 'undefined' && typeof window.localStorage !== 'undefined';
 
 // Get wallet state from localStorage
 export const getWalletState = () => {
+  if (!hasLocalStorage()) {
+    return createDefaultWalletState();
+  }
+
   try {
-    const stored = localStorage.getItem(WALLET_STORAGE_KEY);
+    const stored = window.localStorage.getItem(WALLET_STORAGE_KEY);
     if (!stored) {
-      const initialState = { ...defaultWalletState };
-      localStorage.setItem(WALLET_STORAGE_KEY, JSON.stringify(initialState));
+      const initialState = createDefaultWalletState();
+      window.localStorage.setItem(WALLET_STORAGE_KEY, JSON.stringify(initialState));
       return initialState;
     }
-    return JSON.parse(stored);
+
+    const parsed = JSON.parse(stored);
+    if (!parsed || typeof parsed !== 'object') {
+      return createDefaultWalletState();
+    }
+
+    return {
+      ...createDefaultWalletState(),
+      ...parsed,
+      transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
+    };
   } catch (error) {
     console.error('Error reading wallet state:', error);
-    return { ...defaultWalletState };
+    return createDefaultWalletState();
   }
 };
 
 // Save wallet state to localStorage
 export const saveWalletState = (walletState) => {
+  if (!hasLocalStorage() || !walletState || typeof walletState !== 'object') return;
   try {
-    walletState.lastUpdated = new Date().toISOString();
-    localStorage.setItem(WALLET_STORAGE_KEY, JSON.stringify(walletState));
+    const nextState = {
+      ...walletState,
+      lastUpdated: new Date().toISOString(),
+    };
+    window.localStorage.setItem(WALLET_STORAGE_KEY, JSON.stringify(nextState));
   } catch (error) {
     console.error('Error saving wallet state:', error);
   }
@@ -58,20 +76,19 @@ export const addTransaction = (type, tokenAmount, description, metadata = {}) =>
 
   const amount = parseInt(tokenAmount, 10) || 0;
   const transaction = {
-    id: Date.now() + Math.random().toString(36).substr(2, 9),
+    id: `${Date.now()}_${Math.random().toString(36).slice(2, 11)}`,
     type,
-    amount, // amount (integer tokens)
+    amount,
     description,
     metadata,
-    timestamp: new Date().toISOString()
+    timestamp: new Date().toISOString(),
   };
 
-  // Update tokens based on transaction type
   switch (type) {
     case TRANSACTION_TYPES.DEDUCT:
-      walletState.tokens = Math.max(0, walletState.tokens - amount);
+      walletState.tokens = Math.max(0, (walletState.tokens || 0) - amount);
       walletState.totalTokensSpent = (walletState.totalTokensSpent || 0) + amount;
-      if (metadata.isRequest) {
+      if (metadata?.isRequest) {
         walletState.totalRequests = (walletState.totalRequests || 0) + 1;
       }
       break;
@@ -79,8 +96,13 @@ export const addTransaction = (type, tokenAmount, description, metadata = {}) =>
     case TRANSACTION_TYPES.TOPUP:
       walletState.tokens = (walletState.tokens || 0) + amount;
       break;
+    default:
+      break;
   }
 
+  walletState.transactions = Array.isArray(walletState.transactions)
+    ? walletState.transactions
+    : [];
   walletState.transactions.unshift(transaction);
   if (walletState.transactions.length > 100) {
     walletState.transactions = walletState.transactions.slice(0, 100);
@@ -93,77 +115,104 @@ export const addTransaction = (type, tokenAmount, description, metadata = {}) =>
 // Check if sufficient token balance exists
 export const hasSufficientBalance = (tokenAmount) => {
   const walletState = getWalletState();
-  const amount = typeof tokenAmount === 'number' ? tokenAmount : (parseInt(tokenAmount, 10) || 0);
+  const amount =
+    typeof tokenAmount === 'number'
+      ? tokenAmount
+      : parseInt(tokenAmount, 10) || 0;
   return (walletState.tokens || 0) >= amount;
 };
 
 // Token/Cost utilities
 export const calculateTokenCount = (text) => {
-  // Rough estimation: ~4 characters per token
+  if (!text || typeof text !== 'string') return 0;
   return Math.ceil(text.length / 4);
 };
 
 // Convert USD amount to tokens using TOKEN_VALUE_USD
 export const currencyToTokens = (usdAmount) => {
-  if (!usdAmount || isNaN(usdAmount)) return 0;
-  return Math.ceil((usdAmount) / TOKEN_VALUE_USD);
+  const numeric = Number(usdAmount);
+  if (!Number.isFinite(numeric) || numeric <= 0) return 0;
+  return Math.ceil(numeric / TOKEN_VALUE_USD);
 };
 
 export const tokensToCurrency = (tokens) => {
-  return (tokens * TOKEN_VALUE_USD);
+  const numeric = Number(tokens);
+  if (!Number.isFinite(numeric)) return 0;
+  return numeric * TOKEN_VALUE_USD;
 };
 
-// Calculate text cost (returns both currency and token estimates)
-export const calculateTextCost = (model, inputText, estimatedOutputTokens = 100) => {
+// Calculate text cost using per-token USD pricing
+export const calculateTextCost = (model, inputText = '', estimatedOutputTokens = 100) => {
   const inputTokens = calculateTokenCount(inputText);
-  const inputCostUsd = (inputTokens * (model.pricing.input || 0)) / 1000;
-  const outputCostUsd = (estimatedOutputTokens * (model.pricing.output || 0)) / 1000;
+  const safeOutputTokens = Math.max(0, Number(estimatedOutputTokens) || 0);
+  const inputRate = Number(model?.pricing?.input ?? model?.pricing?.prompt ?? 0) || 0;
+  const outputRate = Number(model?.pricing?.output ?? model?.pricing?.completion ?? 0) || 0;
+
+  const inputCostUsd = inputTokens * inputRate;
+  const outputCostUsd = safeOutputTokens * outputRate;
   const totalCostUsd = inputCostUsd + outputCostUsd;
   const totalCostTokens = currencyToTokens(totalCostUsd);
 
   return {
     inputTokens,
-    outputTokens: estimatedOutputTokens,
+    outputTokens: safeOutputTokens,
     inputCostUsd,
     outputCostUsd,
     totalCostUsd,
-    totalCostTokens
+    totalCostTokens,
   };
 };
 
-// Calculate actual cost after response completion with real token counts
-export const calculateActualTextCost = (model, inputTokens, outputTokens) => {
-  const inputCostUsd = (inputTokens * (model.pricing.input || 0)) / 1000;
-  const outputCostUsd = (outputTokens * (model.pricing.output || 0)) / 1000;
+// Calculate actual cost after response completion with real token counts (per-token USD pricing)
+export const calculateActualTextCost = (model, inputTokens = 0, outputTokens = 0) => {
+  const safeInputTokens = Math.max(0, Number(inputTokens) || 0);
+  const safeOutputTokens = Math.max(0, Number(outputTokens) || 0);
+  const inputRate = Number(model?.pricing?.input ?? model?.pricing?.prompt ?? 0) || 0;
+  const outputRate = Number(model?.pricing?.output ?? model?.pricing?.completion ?? 0) || 0;
+
+  const inputCostUsd = safeInputTokens * inputRate;
+  const outputCostUsd = safeOutputTokens * outputRate;
   const totalCostUsd = inputCostUsd + outputCostUsd;
   const totalCostTokens = currencyToTokens(totalCostUsd);
 
   return {
-    inputTokens,
-    outputTokens,
+    inputTokens: safeInputTokens,
+    outputTokens: safeOutputTokens,
     inputCostUsd,
     outputCostUsd,
     totalCostUsd,
-    totalCostTokens
+    totalCostTokens,
   };
 };
 
 export const calculateImageCost = (model, imageCount = 1) => {
-  if (!model.capabilities.image || !model.pricing.image) {
+  const imageRate = Number(model?.pricing?.image ?? 0) || 0;
+  if (!model?.capabilities?.image || imageRate <= 0) {
     return { imageCostUsd: 0, imageCount: 0, imageCostTokens: 0 };
   }
 
-  const imageCostUsd = imageCount * (model.pricing.image || 0);
-  return { imageCostUsd, imageCount, imageCostTokens: currencyToTokens(imageCostUsd) };
+  const safeCount = Math.max(0, Number(imageCount) || 0);
+  const imageCostUsd = safeCount * imageRate;
+  return {
+    imageCostUsd,
+    imageCount: safeCount,
+    imageCostTokens: currencyToTokens(imageCostUsd),
+  };
 };
 
 export const calculateAudioCost = (model, audioDurationMinutes = 1) => {
-  if (!model.capabilities.audio || !model.pricing.audio) {
+  const audioRate = Number(model?.pricing?.audio ?? 0) || 0;
+  if (!model?.capabilities?.audio || audioRate <= 0) {
     return { audioCostUsd: 0, audioDuration: 0, audioCostTokens: 0 };
   }
 
-  const audioCostUsd = audioDurationMinutes * (model.pricing.audio || 0);
-  return { audioCostUsd, audioDuration: audioDurationMinutes, audioCostTokens: currencyToTokens(audioCostUsd) };
+  const safeMinutes = Math.max(0, Number(audioDurationMinutes) || 0);
+  const audioCostUsd = safeMinutes * audioRate;
+  return {
+    audioCostUsd,
+    audioDuration: safeMinutes,
+    audioCostTokens: currencyToTokens(audioCostUsd),
+  };
 };
 
 // calculateTotalRequestCost: supports two signatures for backward-compatibility
@@ -176,7 +225,8 @@ export const calculateTotalRequestCost = (a, b, c = []) => {
     const models = b;
     let totalUsd = 0;
     let totalTokens = 0;
-    models.forEach(model => {
+    models.forEach((model) => {
+      if (!model) return;
       const cost = calculateTextCost(model, inputText, 150);
       totalUsd += cost.totalCostUsd || 0;
       totalTokens += cost.totalCostTokens || 0;
@@ -185,8 +235,8 @@ export const calculateTotalRequestCost = (a, b, c = []) => {
   }
 
   // Signature (model, inputText, files)
-  const model = a;
-  const inputText = b || '';
+  const model = a || null;
+  const inputText = typeof b === 'string' ? b : '';
   const files = Array.isArray(c) ? c : [];
 
   const textCost = calculateTextCost(model, inputText);
@@ -195,13 +245,16 @@ export const calculateTotalRequestCost = (a, b, c = []) => {
   let audioCostUsd = 0;
   let audioDuration = 0;
 
-  files.forEach(file => {
-    if (file.type && file.type.startsWith('image/')) {
+  files.forEach((file) => {
+    const fileType = file?.type || file?.file?.type || '';
+    const fileSize = Number(file?.size ?? file?.file?.size ?? 0) || 0;
+
+    if (fileType.startsWith('image/')) {
       const imgCost = calculateImageCost(model, 1);
       imageCostUsd += imgCost.imageCostUsd;
       imageCount += 1;
-    } else if (file.type && file.type.startsWith('audio/')) {
-      const estimatedMinutes = Math.max(1, Math.ceil(file.size / (1024 * 1024 * 2)));
+    } else if (fileType.startsWith('audio/')) {
+      const estimatedMinutes = Math.max(1, Math.ceil(fileSize / (1024 * 1024 * 2)));
       const audCost = calculateAudioCost(model, estimatedMinutes);
       audioCostUsd += audCost.audioCostUsd;
       audioDuration += estimatedMinutes;
@@ -218,13 +271,16 @@ export const calculateTotalRequestCost = (a, b, c = []) => {
     audioCostUsd,
     audioDuration,
     totalCostUsd: totalUsd,
-    totalCostTokens: totalTokens
+    totalCostTokens: totalTokens,
   };
 };
 
 // Wallet actions (token amounts)
 export const deductCost = (tokenAmount, description = 'Request deduction', metadata = {}) => {
-  return addTransaction(TRANSACTION_TYPES.DEDUCT, tokenAmount, description, { ...metadata, isRequest: true });
+  return addTransaction(TRANSACTION_TYPES.DEDUCT, tokenAmount, description, {
+    ...metadata,
+    isRequest: true,
+  });
 };
 
 export const refundCost = (tokenAmount, description = 'Refund', metadata = {}) => {
@@ -237,8 +293,14 @@ export const topUpWallet = (tokenAmount, description = 'Wallet top-up') => {
 
 // Reset wallet (for testing/demo purposes)
 export const resetWallet = () => {
-  localStorage.removeItem(WALLET_STORAGE_KEY);
-  return getWalletState(); // This will create a fresh wallet
+  if (hasLocalStorage()) {
+    try {
+      window.localStorage.removeItem(WALLET_STORAGE_KEY);
+    } catch (error) {
+      console.error('Error resetting wallet:', error);
+    }
+  }
+  return getWalletState();
 };
 
 // Formatting helpers
@@ -247,8 +309,11 @@ export const formatTokens = (tokens) => {
   return `${t.toLocaleString()} TOK`;
 };
 
-// Keep legacy export for formatCurrency (currency helpers) in case UI still uses them
+// Keep legacy export for formatCurrency (handles numeric USD or { usd } objects safely)
 export const formatCurrency = (amountUsd) => {
-  if (!amountUsd || isNaN(amountUsd)) return '$0.00';
-  return `$${Number(amountUsd).toFixed(4)}`;
+  const raw = amountUsd && typeof amountUsd === 'object' ? amountUsd.usd : amountUsd;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return '$0.00';
+  if (num < 0.0001) return `$${num.toFixed(6)}`;
+  return `$${num.toFixed(4)}`;
 };

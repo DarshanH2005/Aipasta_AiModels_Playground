@@ -111,7 +111,7 @@ const aiModelSchema = new mongoose.Schema({
   isFree: {
     type: Boolean,
     default: function() {
-      return this.pricing.input === 0 && this.pricing.output === 0;
+      return (this.pricing?.input || 0) === 0 && (this.pricing?.output || 0) === 0;
     }
   },
   lastUpdated: {
@@ -133,7 +133,7 @@ aiModelSchema.index({ isFree: 1 });
 aiModelSchema.index({ status: 1 });
 aiModelSchema.index({ isAvailable: 1 });
 aiModelSchema.index({ 'metadata.popularity.usage': -1 });
-aiModelSchema.index({ cacheExpiry: 1 }, { expireAfterSeconds: 0 });
+aiModelSchema.index({ cacheExpiry: 1 });
 
 // Virtual for formatted pricing
 aiModelSchema.virtual('formattedPricing').get(function() {

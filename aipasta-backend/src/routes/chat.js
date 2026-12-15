@@ -1,122 +1,532 @@
 const express = require('express');
+const mongoose = require('mongoose');
 const ChatSession = require('../models/ChatSession');
 const ChatMessage = require('../models/ChatMessage');
 const AIModel = require('../models/AIModel');
-const { AppError } = require('../middleware/errorHandler');
+const User = require('../models/User');
+const { AppError, buildSafeUserSnapshot } = require('../middleware/errorHandler');
 const { validateChatMessage, validateChatThread, validatePagination } = require('../middleware/validation');
-const { authenticateToken, rateLimitByUser } = require('../middleware/auth');
+const { rateLimitByUser } = require('../middleware/auth');
 const OpenRouterService = require('../services/openRouterService');
 const HuggingFaceService = require('../services/huggingFaceService');
-const router = express.Router();
 
-// Initialize AI services
-console.log('🔑 OpenRouter API Key configured:', process.env.OPENROUTER_API_KEY ? 'YES' : 'NO');
+const router = express.Router();
 
 const openRouterService = new OpenRouterService(process.env.OPENROUTER_API_KEY);
 const huggingFaceService = new HuggingFaceService(process.env.HUGGINGFACE_API_KEY);
 
-// Fallback models for when primary models are rate limited
 const FREE_MODEL_FALLBACKS = [
-  'google/gemini-2.0-flash-exp:free',
-  'meta-llama/llama-3.2-3b-instruct:free',
-  'mistralai/mistral-7b-instruct:free',
-  'qwen/qwen-2-7b-instruct:free',
-  'microsoft/phi-3-mini-128k-instruct:free'
+  'openrouter/free',
+  'google/gemma-4-26b-a4b-it:free',
+  'google/gemma-4-31b-it:free',
+  'nvidia/nemotron-3.5-lightning:free',
+  'z-ai/glm-5.3:free'
 ];
 
-// Rate limiting for chat endpoints
-const chatRateLimit = rateLimitByUser(50, 15 * 60 * 1000); // 50 requests per 15 minutes per user
+const chatRateLimit = rateLimitByUser(50, 15 * 60 * 1000);
 
-// Enhanced locking to allow concurrent model requests for same message
-const chatLocks = new Map(); // userId -> { message, timestamp, requestCount }
+// Per-(userId, sessionId, modelId) in-flight lock so multi-model requests run in parallel
+const chatLocks = new Map();
+const LOCK_TTL_MS = 15000;
 
-// Add a brief delay to reduce race conditions in rapid concurrent requests
-const LOCK_ACQUISITION_DELAY = 10; // 10ms delay to reduce race conditions
+// Short-lived turn deduplication for parallel multi-model requests sharing one user prompt
+const turnDedupMap = new Map();
 
-const acquireChatLock = async (userId, message) => {
-  const userIdStr = userId.toString();
-  
-  // Add small delay to reduce race conditions
-  await new Promise(resolve => setTimeout(resolve, LOCK_ACQUISITION_DELAY));
-  
-  const currentLock = chatLocks.get(userIdStr);
-  
-  // Normalize message to handle potential whitespace differences
-  const normalizedMessage = message ? message.trim() : '';
-  const currentNormalizedMessage = currentLock?.message ? currentLock.message.trim() : '';
-  
-  console.log('🔒 Lock Debug:', { 
-    userIdStr, 
-    message: normalizedMessage, 
-    currentLock: currentLock ? { 
-      message: currentNormalizedMessage, 
-      requestCount: currentLock.requestCount,
-      age: Date.now() - currentLock.timestamp
-    } : 'none',
-    messageMatch: normalizedMessage === currentNormalizedMessage
-  });
-  
-  if (!currentLock) {
-    // No existing lock, create new one
-    chatLocks.set(userIdStr, { message: normalizedMessage, timestamp: Date.now(), requestCount: 1 });
-    console.log('✅ New lock created');
-    return true;
+const buildLockKey = (userId, sessionId, modelId) =>
+  `${userId}:${sessionId || 'new'}:${modelId}`;
+
+const acquireChatLock = (userId, sessionId, modelId) => {
+  const key = buildLockKey(userId, sessionId, modelId);
+  const now = Date.now();
+
+  if (chatLocks.size > 500) {
+    for (const [entryKey, entry] of chatLocks.entries()) {
+      if (!entry || now - entry.timestamp > LOCK_TTL_MS) {
+        chatLocks.delete(entryKey);
+      }
+    }
   }
-  
-  // If same message, allow concurrent processing (for multiple models)
-  if (currentNormalizedMessage === normalizedMessage) {
-    currentLock.requestCount++;
-    currentLock.message = normalizedMessage; // Update with normalized version
-    console.log('✅ Same message, concurrent allowed. New count:', currentLock.requestCount);
-    return true;
+
+  const existing = chatLocks.get(key);
+  if (existing && now - existing.timestamp < LOCK_TTL_MS) {
+    return false;
   }
-  
-  // Different message, check if lock is too old (reduce timeout to 15 seconds for faster recovery)
-  if (Date.now() - currentLock.timestamp > 15000) {
-    chatLocks.set(userIdStr, { message: normalizedMessage, timestamp: Date.now(), requestCount: 1 });
-    console.log('✅ Old lock expired, new lock created');
-    return true;
-  }
-  
-  console.log('❌ Different message and lock is recent', { 
-    current: currentNormalizedMessage, 
-    new: normalizedMessage,
-    lockAge: Date.now() - currentLock.timestamp
-  });
-  return false; // Different message and lock is recent
+
+  chatLocks.set(key, { timestamp: now });
+  return true;
 };
 
-const releaseChatLock = (userId, message) => {
-  const userIdStr = userId.toString();
-  const currentLock = chatLocks.get(userIdStr);
-  
-  // Normalize message to match acquisition normalization
-  const normalizedMessage = message ? message.trim() : '';
-  
-  console.log('🔓 Release Lock Debug:', { 
-    userIdStr, 
-    message: normalizedMessage, 
-    currentLock: currentLock ? { 
-      message: currentLock.message, 
-      requestCount: currentLock.requestCount 
-    } : 'none' 
-  });
-  
-  if (currentLock && currentLock.message === normalizedMessage) {
-    currentLock.requestCount--;
-    console.log('🔓 Lock count decremented to:', currentLock.requestCount);
-    if (currentLock.requestCount <= 0) {
-      chatLocks.delete(userIdStr);
-      console.log('🔓 Lock completely released');
+const releaseChatLock = (userId, sessionId, modelId) => {
+  const key = buildLockKey(userId, sessionId, modelId);
+  chatLocks.delete(key);
+};
+
+const formatSseEvent = (eventName, data) =>
+  `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
+
+const writeSseEvent = (res, eventName, data) => {
+  if (!res || res.writableEnded || res.destroyed) return;
+  res.write(formatSseEvent(eventName, data));
+  if (typeof res.flush === 'function') {
+    res.flush();
+  }
+};
+
+const normalizeAttachments = (attachments) => {
+  if (!Array.isArray(attachments)) return [];
+  return attachments
+    .filter((att) => att && typeof att === 'object')
+    .map((att) => {
+      const url = att.url || (att.data && att.mimeType ? `data:${att.mimeType};base64,${att.data}` : att.data) || '';
+      const inferredType = att.type || (att.mimeType && att.mimeType.startsWith('image/') ? 'image' : 'document');
+      return {
+        type: ['image', 'audio', 'document', 'video'].includes(inferredType) ? inferredType : 'document',
+        filename: att.filename || att.name || undefined,
+        originalName: att.originalName || att.name || undefined,
+        size: typeof att.size === 'number' ? att.size : undefined,
+        mimeType: att.mimeType || att.contentType || undefined,
+        url: typeof url === 'string' ? url : undefined,
+        metadata: att.metadata
+      };
+    });
+};
+
+const buildMessageContent = (textContent, attachments = [], provider = 'OpenRouter') => {
+  const safeText = typeof textContent === 'string' ? textContent : String(textContent || '');
+  const imageAttachments = (Array.isArray(attachments) ? attachments : []).filter(
+    (att) =>
+      att &&
+      (att.type === 'image' || (att.mimeType && att.mimeType.startsWith('image/'))) &&
+      att.url
+  );
+
+  if (imageAttachments.length === 0 || provider !== 'OpenRouter') {
+    return safeText;
+  }
+
+  const parts = [{ type: 'text', text: safeText }];
+  for (const att of imageAttachments) {
+    parts.push({
+      type: 'image_url',
+      image_url: { url: att.url }
+    });
+  }
+  return parts;
+};
+
+const calculateMessageCost = (promptTokens = 0, completionTokens = 0, model = null) => {
+  const USD_TO_INR = 83;
+  let inputRate = Number(model?.pricing?.input);
+  let outputRate = Number(model?.pricing?.output);
+
+  if (!model || !model.pricing || !Number.isFinite(inputRate) || !Number.isFinite(outputRate)) {
+    // Default estimate: $0.001 per 1k input tokens, $0.002 per 1k output tokens
+    inputRate = 0.000001;
+    outputRate = 0.000002;
+  } else {
+    // Safety guard if a legacy model stored pricing per 1K tokens (> 0.01/tok)
+    if (inputRate > 0.01) inputRate = inputRate / 1000;
+    if (outputRate > 0.01) outputRate = outputRate / 1000;
+  }
+
+  const safePrompt = Math.max(0, Number(promptTokens) || 0);
+  const safeCompletion = Math.max(0, Number(completionTokens) || 0);
+  const inputCost = safePrompt * inputRate;
+  const outputCost = safeCompletion * outputRate;
+  const totalCost = inputCost + outputCost;
+
+  return {
+    inputCost,
+    outputCost,
+    imageCost: 0,
+    totalCost,
+    currency: 'USD',
+    usd: totalCost,
+    inr: totalCost * USD_TO_INR
+  };
+};
+
+const resolveModelAndType = async (modelId) => {
+  let model = null;
+  try {
+    model = await AIModel.findOne({ modelId });
+  } catch (error) {
+    console.warn(`Model DB lookup failed for ${modelId}:`, error.message);
+  }
+
+  if (model && !model.isAvailable) {
+    const unavailErr = new AppError('Model is currently unavailable', 503);
+    unavailErr.code = 'PROVIDER_ERROR';
+    unavailErr.provider = model.provider || 'OpenRouter';
+    throw unavailErr;
+  }
+
+  const resolvedOpenRouterModel = !model
+    ? (openRouterService.getCachedModel(modelId) || await openRouterService.resolveModel(modelId))
+    : null;
+  const effectiveModel = model || resolvedOpenRouterModel;
+
+  let modelType = 'free';
+  if (effectiveModel && effectiveModel.pricing) {
+    const inputP = Number(effectiveModel.pricing.input);
+    const outputP = Number(effectiveModel.pricing.output);
+    const imageP = Number(effectiveModel.pricing.image) || 0;
+    if (Number.isFinite(inputP) && Number.isFinite(outputP)) {
+      modelType = (inputP === 0 && outputP === 0 && imageP === 0) ? 'free' : 'paid';
+    } else {
+      modelType = 'paid';
     }
   } else {
-    console.log('🔓 No matching lock found - trying force cleanup for old locks');
-    // Force cleanup of any old locks (older than 15 seconds)
-    if (currentLock && Date.now() - currentLock.timestamp > 15000) {
-      chatLocks.delete(userIdStr);
-      console.log('🔓 Force released old lock');
+    const lowerId = String(modelId || '').toLowerCase();
+    const isKnownFree =
+      lowerId === 'openrouter/free' ||
+      lowerId.endsWith(':free') ||
+      lowerId.endsWith('/free');
+    modelType = isKnownFree ? 'free' : 'paid';
+  }
+
+  const provider = effectiveModel?.provider || 'OpenRouter';
+
+  return { dbModel: model, effectiveModel, modelType, provider };
+};
+
+const resolveOrCreateSessionAndUserMessage = async ({
+  userId,
+  sessionId,
+  message,
+  modelId,
+  effectiveModel,
+  normalizedAttachments,
+  req
+}) => {
+  const normalizedMsg = message.trim();
+  const isLocalSession = typeof sessionId === 'string' && sessionId.startsWith('local_session_');
+  const dedupKey = `${userId}:${sessionId || 'new'}:${normalizedMsg}`;
+
+  const existingTurn = turnDedupMap.get(dedupKey);
+  if (existingTurn && Date.now() - existingTurn.timestamp < 5000) {
+    const shared = await existingTurn.promise;
+    return {
+      session: shared.session,
+      userMessage: shared.userMessage,
+      isTurnCreator: false
+    };
+  }
+
+  const turnPromise = (async () => {
+    let session = null;
+    if (sessionId && !isLocalSession) {
+      session = await ChatSession.findUserSession(sessionId, userId);
+      if (!session) {
+        throw new AppError('Chat session not found', 404);
+      }
+    } else {
+      const newSessionId = `chat_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`;
+      session = await ChatSession.create({
+        sessionId: newSessionId,
+        userId,
+        title: normalizedMsg.substring(0, 50) + (normalizedMsg.length > 50 ? '...' : ''),
+        models: [
+          {
+            id: modelId,
+            name: effectiveModel?.name || modelId.split('/').pop() || modelId,
+            provider: effectiveModel?.provider || 'OpenRouter',
+            usageCount: 0
+          }
+        ]
+      });
+    }
+
+    const userMessageId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`;
+    const userMessage = await ChatMessage.create({
+      sessionId: session.sessionId,
+      userId,
+      messageId: userMessageId,
+      role: 'user',
+      content: message,
+      attachments: normalizedAttachments,
+      model: {
+        id: modelId,
+        name: effectiveModel?.name || modelId.split('/').pop() || modelId,
+        provider: effectiveModel?.provider || 'OpenRouter'
+      },
+      metadata: {
+        userAgent: req.headers['user-agent'],
+        ipAddress: req.ip
+      }
+    });
+
+    return { session, userMessage };
+  })();
+
+  turnDedupMap.set(dedupKey, { promise: turnPromise, timestamp: Date.now() });
+
+  try {
+    const created = await turnPromise;
+    const cleanupTimer = setTimeout(() => {
+      const current = turnDedupMap.get(dedupKey);
+      if (current && current.promise === turnPromise) {
+        turnDedupMap.delete(dedupKey);
+      }
+    }, 2000);
+    cleanupTimer.unref?.();
+
+    return {
+      session: created.session,
+      userMessage: created.userMessage,
+      isTurnCreator: true
+    };
+  } catch (err) {
+    turnDedupMap.delete(dedupKey);
+    throw err;
+  }
+};
+
+const prepareConversationMessages = async ({ session, userMessage, message, normalizedAttachments, provider }) => {
+  const conversationHistory = await ChatMessage.find({
+    sessionId: session.sessionId,
+    _id: { $ne: userMessage._id }
+  })
+    .sort({ createdAt: 1 })
+    .limit(19);
+
+  const messages = conversationHistory.map((msg) => ({
+    role: msg.role,
+    content: buildMessageContent(msg.content, msg.attachments, provider)
+  }));
+
+  messages.push({
+    role: 'user',
+    content: buildMessageContent(message, normalizedAttachments, provider)
+  });
+
+  return messages;
+};
+
+const isRetryableProviderError = (modelError) => {
+  const msg = String(modelError?.message || '');
+  const status = modelError?.statusCode;
+  return (
+    status === 429 ||
+    status === 502 ||
+    status === 503 ||
+    msg.includes('rate-limited') ||
+    msg.includes('Too Many Requests') ||
+    msg.includes('429') ||
+    msg.includes('Provider returned error') ||
+    msg.includes('502') ||
+    msg.includes('503') ||
+    msg.includes('unavailable') ||
+    msg.includes('upstream') ||
+    msg.includes('not a valid model ID')
+  );
+};
+
+const classifyProviderError = (error, provider) => {
+  const providerName = provider || 'AI provider';
+  const msg = error?.message || String(error);
+
+  if (
+    error?.statusCode === 429 ||
+    msg.includes('rate-limited') ||
+    msg.includes('Too Many Requests') ||
+    msg.includes('429')
+  ) {
+    const providerErr = new AppError(
+      'The selected AI model is experiencing high demand. Please try again shortly or select a different model.',
+      429
+    );
+    providerErr.code = 'RATE_LIMIT';
+    providerErr.provider = providerName;
+    providerErr.retryAfter = 30;
+    providerErr.suggestion = 'Try refreshing or selecting a different AI model';
+    return providerErr;
+  }
+
+  const statusCode = error?.statusCode && error.statusCode >= 400 && error.statusCode < 600
+    ? error.statusCode
+    : 503;
+  const providerErr = new AppError(`AI provider (${providerName}) error: ${msg}`, statusCode);
+  providerErr.code = 'PROVIDER_ERROR';
+  providerErr.provider = providerName;
+  return providerErr;
+};
+
+const finalizeTokenUsageAndPersist = async ({
+  userId,
+  req,
+  session,
+  isTurnCreator,
+  dbModel,
+  effectiveModel,
+  finalModelId,
+  provider,
+  modelType,
+  message,
+  aiResponse,
+  reportedUsage,
+  cost,
+  options,
+  startTime
+}) => {
+  const promptLen = message ? message.length : 0;
+  const completionLen = aiResponse ? aiResponse.length : 0;
+  const estimatedTokens = Math.ceil((promptLen + completionLen) / 4);
+  const reportedTotal = reportedUsage?.totalTokens || 0;
+  const finalTokens = Math.max(reportedTotal, estimatedTokens, 1);
+
+  const usage = {
+    promptTokens: reportedUsage?.promptTokens || Math.ceil(promptLen / 4),
+    completionTokens: reportedUsage?.completionTokens || Math.ceil(completionLen / 4),
+    totalTokens: finalTokens
+  };
+
+  let currentUser = await User.findById(userId).populate('currentPlan');
+  let deductedAmount = 0;
+
+  if (currentUser && (currentUser.tokens?.balance || 0) > 0) {
+    const toDeduct = Math.min(currentUser.tokens.balance, finalTokens);
+    try {
+      const deductRes = await currentUser.deductTokens(toDeduct, modelType, {
+        description: `Chat with ${finalModelId}`,
+        metadata: { modelId: finalModelId, sessionId: session.sessionId }
+      });
+      deductedAmount = deductRes.deducted || toDeduct;
+    } catch (deductErr) {
+      console.error('Token deduction error:', deductErr.message);
     }
   }
+
+  const aiMessageId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`;
+  const resolvedUsedModel = effectiveModel?.modelId === finalModelId
+    ? effectiveModel
+    : (openRouterService.getCachedModel(finalModelId) || effectiveModel);
+  const modelName = resolvedUsedModel?.name || finalModelId.split('/').pop() || finalModelId;
+
+  const aiMessage = await ChatMessage.create({
+    sessionId: session.sessionId,
+    userId,
+    messageId: aiMessageId,
+    role: 'assistant',
+    content: aiResponse,
+    model: {
+      id: finalModelId,
+      name: modelName,
+      provider
+    },
+    usage: {
+      inputTokens: usage.promptTokens,
+      outputTokens: usage.completionTokens,
+      totalTokens: usage.totalTokens
+    },
+    cost: {
+      inputCost: cost.inputCost,
+      outputCost: cost.outputCost,
+      imageCost: cost.imageCost || 0,
+      totalCost: cost.totalCost,
+      currency: 'USD'
+    },
+    tokensDeducted: deductedAmount,
+    modelType,
+    responseTime: Date.now() - startTime,
+    status: 'completed',
+    metadata: {
+      temperature: options.temperature ?? 0.7,
+      maxTokens: options.max_tokens ?? 1000,
+      topP: options.top_p ?? 0.9,
+      userAgent: req.headers['user-agent'],
+      ipAddress: req.ip
+    }
+  });
+
+  const messageIncrement = isTurnCreator ? 2 : 1;
+  const nextExpiry = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+
+  const modelUpdateResult = await ChatSession.updateOne(
+    { _id: session._id, 'models.id': finalModelId },
+    {
+      $inc: {
+        messageCount: messageIncrement,
+        totalTokens: usage.totalTokens,
+        totalCost: cost.usd,
+        'models.$.usageCount': 1
+      },
+      $set: {
+        lastMessageAt: new Date(),
+        expiresAt: nextExpiry
+      }
+    }
+  );
+
+  let updatedSession;
+  if (modelUpdateResult.matchedCount === 0) {
+    updatedSession = await ChatSession.findByIdAndUpdate(
+      session._id,
+      {
+        $inc: {
+          messageCount: messageIncrement,
+          totalTokens: usage.totalTokens,
+          totalCost: cost.usd
+        },
+        $set: {
+          lastMessageAt: new Date(),
+          expiresAt: nextExpiry
+        },
+        $push: {
+          models: {
+            id: finalModelId,
+            name: modelName,
+            provider,
+            usageCount: 1
+          }
+        }
+      },
+      { new: true }
+    );
+  } else {
+    updatedSession = await ChatSession.findById(session._id);
+  }
+
+  try {
+    await User.findByIdAndUpdate(userId, {
+      $inc: {
+        'stats.messagesGenerated': 1,
+        'stats.totalCost.usd': cost.usd,
+        'stats.totalCost.inr': cost.inr,
+        'usage.totalTokens': usage.totalTokens,
+        'usage.totalCost': cost.usd
+      },
+      $set: {
+        'stats.lastActive': new Date()
+      }
+    });
+  } catch (statsError) {
+    console.error('Error updating user stats:', statsError.message);
+  }
+
+  if (dbModel) {
+    try {
+      await AIModel.findByIdAndUpdate(dbModel._id, {
+        $inc: { 'metadata.popularity.usage': 1 }
+      });
+    } catch (metaErr) {
+      console.error('Failed to update model usage metadata:', metaErr.message);
+    }
+  }
+
+  const refreshedUser = await User.findById(userId).populate('currentPlan');
+  if (refreshedUser && req.user) {
+    req.user.tokens = refreshedUser.tokens;
+    req.user.credits = refreshedUser.credits;
+  }
+
+  return {
+    aiMessage,
+    usage,
+    actualTokensUsed: deductedAmount || finalTokens,
+    updatedSession: updatedSession || session,
+    refreshedUser: refreshedUser || currentUser
+  };
 };
 
 // @desc    Create new chat thread/session
@@ -124,19 +534,10 @@ const releaseChatLock = (userId, message) => {
 // @access  Private
 const createChatThread = async (req, res, next) => {
   try {
-    console.log('🚀 Create Chat Thread called:', {
-      body: req.body,
-      user: req.user ? { id: req.user._id, email: req.user.email, credits: req.user.credits } : 'No user',
-      hasAuthHeader: !!req.headers.authorization
-    });
-
     const { title, modelId } = req.body;
     const userId = req.user._id;
+    const sessionId = `chat_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`;
 
-    // Generate unique session ID for authenticated users
-    const sessionId = `chat_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-
-    // Validate model if provided (optional - fallback to direct API integration)
     let model = null;
     if (modelId) {
       try {
@@ -144,17 +545,11 @@ const createChatThread = async (req, res, next) => {
         if (model && !model.isAvailable) {
           return next(new AppError('Model is currently unavailable', 503));
         }
-        // If model not found in database, continue anyway (direct API integration)
-        if (!model) {
-          console.log(`Model ${modelId} not found in database, continuing with direct API integration`);
-        }
       } catch (error) {
         console.warn(`Model validation failed for ${modelId}:`, error.message);
-        // Continue anyway - direct API integration will handle model validation
       }
     }
 
-    // Create new chat session
     const session = await ChatSession.create({
       sessionId,
       userId,
@@ -171,7 +566,7 @@ const createChatThread = async (req, res, next) => {
       }] : [],
       metadata: {
         userAgent: req.headers['user-agent'],
-        ipAddress: req.ip || req.connection.remoteAddress
+        ipAddress: req.ip
       },
       lastMessageAt: new Date()
     });
@@ -182,6 +577,7 @@ const createChatThread = async (req, res, next) => {
       data: {
         session: {
           _id: session._id,
+          id: session._id,
           sessionId: session.sessionId,
           title: session.title,
           isActive: session.isActive,
@@ -195,14 +591,6 @@ const createChatThread = async (req, res, next) => {
       }
     });
   } catch (error) {
-    console.error('❌ Create Chat Thread Error:', {
-      message: error.message,
-      stack: error.stack,
-      name: error.name,
-      requestBody: req.body,
-      userId: req.user?._id,
-      timestamp: new Date().toISOString()
-    });
     next(error);
   }
 };
@@ -212,63 +600,48 @@ const createChatThread = async (req, res, next) => {
 // @access  Private
 const sendChatMessage = async (req, res, next) => {
   const userId = req.user?._id;
-  
-  // DEBUG LOGGING
-  const fs = require('fs');
-  const logLine = `[${new Date().toISOString()}] REQ: ${JSON.stringify({ 
-      userId: userId?.toString(), 
-      sessionId: req.body.sessionId, 
-      message: req.body.message?.substring(0,20) 
-  })}\n`;
+  const { message, modelId, sessionId, attachments = [], options = {} } = req.body;
 
+  if (!userId) {
+    return next(new AppError('User not authenticated', 401));
+  }
+  if (!message || !message.trim()) {
+    return next(new AppError('Message is required', 400));
+  }
+  if (!modelId) {
+    return next(new AppError('Model ID is required', 400));
+  }
 
-  // Declare variables outside try/catch for access in catch block & deduplication
+  const lockAcquired = acquireChatLock(userId, sessionId, modelId);
+  if (!lockAcquired) {
+    const lockErr = new AppError('Please wait for your previous request to this model to complete.', 429);
+    lockErr.code = 'RATE_LIMIT';
+    return next(lockErr);
+  }
+
   let session = null;
   let userMessage = null;
-  let model = null;
-  
-  const { message, modelId, sessionId, options = {} } = req.body;
+  let dbModel = null;
+  let effectiveModel = null;
+  let provider = 'OpenRouter';
 
-  // Acquire lock to prevent concurrent requests from same user (but allow same message + different models)
-  const lockAcquired = await acquireChatLock(userId, message);
-  if (!lockAcquired) {
-    return next(new AppError('Please wait for your previous message to complete before sending another.', 429));
-  }
-  
   try {
-    console.log('🚀 Chat API called:', {
-      body: req.body,
-      user: req.user ? { id: req.user._id, email: req.user.email, credits: req.user.credits } : 'No user',
-      hasAuthHeader: !!req.headers.authorization
-    });
+    const user = await User.findById(userId).populate('currentPlan');
+    if (!user) {
+      return next(new AppError('User not found', 404));
+    }
+    req.user = user;
 
-    // Validate required fields
-    if (!message || !message.trim()) {
-      console.log('❌ Missing message');
-      return next(new AppError('Message is required', 400));
+    if ((user.tokens?.balance ?? 0) <= 0) {
+      const tokenErr = new AppError(
+        `Insufficient tokens. You have ${user.tokens?.balance || 0} tokens available. Please add more tokens to continue.`,
+        402
+      );
+      tokenErr.code = 'INSUFFICIENT_TOKENS';
+      return next(tokenErr);
     }
 
-    if (!modelId) {
-      console.log('❌ Missing modelId');
-      return next(new AppError('Model ID is required', 400));
-    }
-
-    if (!req.user) {
-      console.log('❌ No user found in request');
-      return next(new AppError('User not authenticated', 401));
-    }
-
-    const userId = req.user._id;
-    console.log('✅ User authenticated:', { userId, credits: req.user.credits, tokens: req.user.tokens?.balance });
-
-    // Check if user has credits/tokens
-    if (!req.user.hasCredits(1)) {
-      console.log('❌ Insufficient tokens:', { credits: req.user.credits, tokens: req.user.tokens?.balance });
-      return next(new AppError('Insufficient credits. Please upgrade your account.', 403));
-    }
-
-    // Check user limits using subscription limits instead of undefined usageLimits
-    const dailyLimit = req.user.subscription?.limits?.requestsPerDay || 50; // Default to 50 if not set
+    const dailyLimit = user.subscription?.limits?.requestsPerDay || 50;
     const now = new Date();
     const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     const dailyUsage = await ChatMessage.countDocuments({
@@ -277,614 +650,543 @@ const sendChatMessage = async (req, res, next) => {
     });
 
     if (dailyUsage >= dailyLimit) {
-      return next(new AppError('Daily request limit exceeded', 429));
+      const limitErr = new AppError('Daily request limit exceeded', 429);
+      limitErr.code = 'RATE_LIMIT';
+      return next(limitErr);
     }
 
-    // Get or validate model (optional - allow direct API integration)
-    model = null;
-    try {
-      model = await AIModel.findOne({ modelId });
-      if (model && !model.isAvailable) {
-        return next(new AppError('Model is currently unavailable', 503));
-      }
-      
-      // Check if user can use premium models (only if model exists in database)
-        if (model && model.pricing.input > 0 && req.user.role === 'user') {
-        // Return a structured paywall error so the frontend can show an appropriate UI
-        const accessErr = new AppError('Premium model access requires subscription', 403);
-        accessErr.code = 'PAYWALL';
-        accessErr.requiredPlan = 'pro';
-        return next(accessErr);
-      }
-    } catch (error) {
-      console.warn(`Model validation failed for ${modelId}:`, error.message);
-      // Continue anyway - direct API integration will handle model validation
-    }
+    const modelInfo = await resolveModelAndType(modelId);
+    dbModel = modelInfo.dbModel;
+    effectiveModel = modelInfo.effectiveModel;
+    const modelType = modelInfo.modelType;
+    provider = modelInfo.provider;
 
-    // If model not found in database, log but continue (direct API integration)
-    if (!model) {
-      console.log(`Model ${modelId} not found in database, continuing with direct API integration`);
-    }
-
-    // Get or create chat session
-    if (sessionId) {
-      session = await ChatSession.findOne({ _id: sessionId, userId });
-      if (!session) {
-        return next(new AppError('Chat session not found', 404));
-      }
-    } else {
-      // Create new session with auto-generated sessionId
-      const newSessionId = `chat_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-      session = await ChatSession.create({
-        sessionId: newSessionId,
-        userId,
-        title: message.substring(0, 50) + (message.length > 50 ? '...' : ''),
-        models: model ? [{
-          id: model.modelId || modelId,
-          name: model.name || modelId.split('/').pop() || modelId,
-          provider: model.provider || 'OpenRouter',
-          usageCount: 0
-        }] : []
-      });
-    }
-
-    // Determine model type and token cost
-    let modelType = 'free';
-    let tokenCost = 1;
-    
-    if (model && model.pricing) {
-      // If model has pricing, determine if it's free or paid
-      if (model.pricing.input > 0 || model.pricing.output > 0) {
-        modelType = 'paid';
-        tokenCost = 10; // 10 tokens for paid models
-      }
-    } else {
-      // For direct API calls without model in DB, check model ID for "free" designation
-      // Enhanced detection for free models including OpenRouter free models
-      const isFreeModel = modelId.includes(':free') || 
-                         modelId.includes('free') || 
-                         modelId.includes('Free') ||
-                         modelId.includes('-free') ||
-                         modelId.includes('/free') ||
-                         modelId.endsWith(':free') ||
-                         // OpenRouter specific free model patterns
-                         modelId.includes('meta-llama/llama-3.1-405b-instruct:free') ||
-                         modelId.includes('google/gemini-flash-1.5:free') ||
-                         modelId.includes('mistralai/mistral-7b-instruct:free');
-      
-      if (isFreeModel) {
-        modelType = 'free';
-        tokenCost = 1;
-        console.log(`🆓 Detected free model: ${modelId}`);
-      } else {
-        modelType = 'paid';
-        tokenCost = 10;
-        console.log(`💳 Detected paid model: ${modelId}`);
-      }
-    }
-    
-    // Check if user can use this model type
-    const user = await require('../models/User').findById(userId);
     if (!user.canUseModel(modelType)) {
-      // Provide structured paywall information for the client to act on (show upgrade modal, suggest free alternatives)
       const payErr = new AppError(`Access denied. This ${modelType} model requires a suitable plan.`, 403);
       payErr.code = 'PAYWALL';
-      payErr.requiredPlan = modelType === 'paid' ? 'pro' : (modelType === 'premium' ? 'enterprise' : 'free');
+      payErr.requiredPlan = modelType === 'premium' ? 'enterprise' : (modelType === 'paid' ? 'pro' : 'free');
       return next(payErr);
     }
-    
-    // Pre-check token availability using a reasonable estimate
-    // We use the requested max_tokens (or default 1000) as an upper-bound estimate.
-    // Actual deduction happens after the AI response based on real usage.
-    const estimatedTokenUsage = Number(options.max_tokens) || 1000;
-    if (user.tokens.balance < estimatedTokenUsage) {
-      // Allow the request if the user has *some* tokens — we'll deduct actual usage later
-      // Only block if balance is truly zero
-      if (user.tokens.balance <= 0) {
-        try { req.user = user; } catch (e) { /* ignore */ }
-        return next(new AppError(`Insufficient tokens. You have ${user.tokens.balance} tokens available. Please add more tokens to continue.`, 402));
-      }
-      console.log(`⚠️ User has ${user.tokens.balance} tokens, estimated usage: ${estimatedTokenUsage} — allowing request, will deduct actual usage`);
-    }
-    
-    console.log(`💰 Pre-check passed: User has ${user.tokens.balance} tokens, estimated usage: ${estimatedTokenUsage}`);
-    
-    // Note: Final token deduction happens after AI response based on actual usage
 
-    // Create user message with proper messageId and ensure chronological order
-    // Check if we can reuse an existing user message from a concurrent request (deduplication)
-    const currentLock = chatLocks.get(userId.toString());
-    
-    // DEBUG LOG
-    const fs = require('fs');
-    try {
+    const normalizedAttachments = normalizeAttachments(attachments);
+    const turn = await resolveOrCreateSessionAndUserMessage({
+      userId,
+      sessionId,
+      message,
+      modelId,
+      effectiveModel,
+      normalizedAttachments,
+      req
+    });
 
-    } catch(e) {}
-    
-    // We strictly check for same message AND same session ID to avoid collisions
-    // Note: sessionId might differ if concurrent requests trigger new session creation, 
-    // but typically multi-model generation shares the same sessionId context.
-    if (currentLock && 
-        currentLock.userMessagePromise && 
-        currentLock.message === message.trim() &&
-        (!currentLock.sessionId || currentLock.sessionId === session.sessionId)) {
-      console.log('🔄 Reusing existing user message due to concurrent request');
-      try { require('fs').appendFileSync('debug_chat.log', `[${new Date().toISOString()}] ACTION: REUSED\n`); } catch(e){}
-      userMessage = await currentLock.userMessagePromise;
-    } else {
-      const userMessagePromise = (async () => {
-        const userMessageId = `msg_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-        console.log(`💬 Creating user message with sessionId: ${session.sessionId} for session _id: ${session._id}`);
-        try { require('fs').appendFileSync('debug_chat.log', `[${new Date().toISOString()}] ACTION: CREATING NEW for Session ${session.sessionId}\n`); } catch(e){}
-        
-        // Add a small delay for timestamp ordering
-        await new Promise(resolve => setTimeout(resolve, 10));
-        
-        return await ChatMessage.create({
-          sessionId: session.sessionId, // Use session.sessionId instead of session._id
-          userId,
-          messageId: userMessageId,
-          role: 'user',
-          content: message,
-          model: {
-            id: modelId,
-            name: model ? model.name : (modelId.split('/').pop() || modelId),
-            provider: model ? model.provider : 'OpenRouter'
-          },
-          metadata: {
-            userAgent: req.headers['user-agent'],
-            ipAddress: req.ip || req.connection.remoteAddress
-          }
-        });
-      })();
+    session = turn.session;
+    userMessage = turn.userMessage;
+    const isTurnCreator = turn.isTurnCreator;
 
-      if (currentLock) {
-        currentLock.userMessagePromise = userMessagePromise;
-        currentLock.sessionId = session.sessionId;
-      }
-      
-      userMessage = await userMessagePromise;
-    }
+    const messages = await prepareConversationMessages({
+      session,
+      userMessage,
+      message,
+      normalizedAttachments,
+      provider
+    });
 
-    // Get conversation history for context (excluding the just-created user message to avoid duplicates)
-    const conversationHistory = await ChatMessage.find({ 
-      sessionId: session.sessionId,
-      _id: { $ne: userMessage._id } // Exclude the message we just created
-    })
-      .sort({ createdAt: 1 })
-      .limit(19); // Limit to 19 to make room for current message
-
-    // Prepare messages for AI service in proper chronological order
-    const messages = conversationHistory.map(msg => ({
-      role: msg.role,
-      content: msg.content
-    }));
-
-    // Add the current user message at the end (most recent)
-    messages.push({ role: 'user', content: message });
-
-    console.log(`📝 Sending ${messages.length} messages to AI service:`, messages.map((msg, i) => `${i+1}. ${msg.role}: ${msg.content.substring(0, 50)}...`));
-
-    let aiResponse;
-    let usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
-    let cost = { usd: 0, inr: 0 };
-    let finalModelId = modelId; // Track the actual model used (may differ due to fallbacks)
+    let aiResponse = '';
+    let reportedUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+    let finalModelId = modelId;
     const startTime = Date.now();
-    
-    // Route to appropriate AI service based on provider (or default to OpenRouter for direct API)
-    const provider = model ? model.provider : 'OpenRouter';
 
     try {
-      
       if (provider === 'OpenRouter') {
-        console.log('🔄 Calling OpenRouter service with:', { modelId, messagesCount: messages.length });
-        console.log('🔑 Service has API key:', openRouterService.apiKey ? 'YES' : 'NO');
-        
-        let response;
-        let finalModelId = modelId;
-        let attemptedModels = [modelId];
-        
-        // Try the requested model first, then fallback models if rate limited
-        const modelsToTry = modelType === 'free' ? [modelId, ...FREE_MODEL_FALLBACKS] : [modelId];
-        
-        for (const tryModelId of modelsToTry) {
-          try {
-            console.log(`🎯 Attempting model: ${tryModelId}`);
-            
-            response = await openRouterService.createChatCompletion(tryModelId, messages, {
-              temperature: options.temperature || 0.7,
-              max_tokens: options.max_tokens || 1000,
-              top_p: options.top_p || 0.9,
-              top_k: options.top_k,
-              frequency_penalty: options.frequency_penalty,
-              presence_penalty: options.presence_penalty
-            });
-            
-            finalModelId = tryModelId;
-            if (tryModelId !== modelId) {
-              console.log(`✅ Fallback successful: ${modelId} → ${tryModelId}`);
-            }
-            break; // Success! Exit the retry loop
-            
-          } catch (modelError) {
-            attemptedModels.push(tryModelId);
-            console.log(`❌ Model ${tryModelId} failed:`, modelError.message);
-            
-            // If it's not a rate limit or provider error, don't try other models
-            const isRetryable = 
-              modelError.message?.includes('rate-limited') || 
-              modelError.message?.includes('Too Many Requests') || 
-              modelError.message?.includes('429') ||
-              modelError.message?.includes('Provider returned error') ||
-              modelError.message?.includes('502') ||
-              modelError.message?.includes('503') ||
-              modelError.message?.includes('unavailable') ||
-              modelError.message?.includes('upstream') ||
-              modelError.message?.includes('not a valid model ID') ||
-              modelError.message?.includes('400');
+        let response = null;
+        const modelsToTry = modelType === 'free'
+          ? [modelId, ...FREE_MODEL_FALLBACKS.filter((m) => m !== modelId)]
+          : [modelId];
+        const attemptedModels = [];
 
-            if (!isRetryable) {
-              throw modelError; // Re-throw non-retryable errors
+        for (const tryModelId of modelsToTry) {
+          attemptedModels.push(tryModelId);
+          try {
+            response = await openRouterService.createChatCompletion(tryModelId, messages, {
+              temperature: options.temperature ?? 0.7,
+              max_tokens: options.max_tokens ?? 1000,
+              top_p: options.top_p ?? 0.9,
+              top_k: options.top_k,
+              frequency_penalty: options.frequency_penalty ?? 0,
+              presence_penalty: options.presence_penalty ?? 0
+            });
+            finalModelId = tryModelId;
+            break;
+          } catch (modelError) {
+            if (!isRetryableProviderError(modelError) || tryModelId === modelsToTry[modelsToTry.length - 1]) {
+              throw modelError;
             }
-            
-            // Continue to next model if rate limited or provider error
-            console.log(`⏩ Error on ${tryModelId} (${modelError.message}), trying next fallback...`);
-            
-            // Add a small delay before trying the next model to avoid hammering the API
-            await new Promise(resolve => setTimeout(resolve, 1000));
+            await new Promise((resolve) => setTimeout(resolve, 300));
           }
         }
-        
-        // If all models failed, throw the last error
+
         if (!response) {
-          throw new Error(`All available models failed. Attempted: ${attemptedModels.join(', ')}. Last error: ${attemptedModels.length > 0 ? 'Check logs' : 'Unknown'}`);
+          throw new Error(`All attempted models failed (${attemptedModels.join(', ')})`);
         }
 
-        aiResponse = response.choices[0]?.message?.content || 'No response generated';
-        
-        // Extract usage information
+        aiResponse = response.choices?.[0]?.message?.content || 'No response generated';
         if (response.usage) {
-          usage = {
+          reportedUsage = {
             promptTokens: response.usage.prompt_tokens || 0,
             completionTokens: response.usage.completion_tokens || 0,
             totalTokens: response.usage.total_tokens || 0
           };
-
-          // Calculate cost (use model pricing if available, otherwise estimate)
-          if (model && model.pricing) {
-            const promptCost = (usage.promptTokens / 1000) * model.pricing.input;
-            const completionCost = (usage.completionTokens / 1000) * model.pricing.output;
-            cost.usd = promptCost + completionCost;
-            cost.inr = cost.usd * 83; // Approximate USD to INR conversion
-          } else {
-            // Default pricing estimate for unknown models
-            const promptCost = (usage.promptTokens / 1000) * 0.001; // $0.001 per 1k tokens
-            const completionCost = (usage.completionTokens / 1000) * 0.002; // $0.002 per 1k tokens
-            cost.usd = promptCost + completionCost;
-            cost.inr = cost.usd * 83;
-          }
         }
-
-        console.log('✅ OpenRouter API successful response:', {
-          choices: response.choices?.length || 0,
-          usage: response.usage,
-          model: response.model || finalModelId,
-          actualModelUsed: finalModelId,
-          requestedModel: req.body.modelId, // Original requested model
-          fallbackUsed: finalModelId !== req.body.modelId,
-          dailyLimitUsed: response.dailyLimitUsed || false,
-          creditsCharged: response.creditsCharged || 0
-        });
-        
-        // Note: modelId remains as requested, finalModelId is used for actual model tracking
-
       } else if (provider === 'Hugging Face') {
-        const response = await huggingFaceService.createTextGeneration(modelId, message, {
-          temperature: options.temperature || 0.7,
-          max_tokens: options.max_tokens || 1000,
-          top_p: options.top_p || 0.9,
-          top_k: options.top_k || 50
+        const response = await huggingFaceService.createChatCompletion(modelId, messages, {
+          temperature: options.temperature ?? 0.7,
+          max_tokens: options.max_tokens ?? 1000,
+          top_p: options.top_p ?? 0.9
         });
 
-        aiResponse = Array.isArray(response) && response[0]?.generated_text 
-          ? response[0].generated_text.replace(message, '').trim()
-          : 'No response generated';
-
-        // HuggingFace doesn't provide usage stats, estimate based on response length
-        usage = {
-          promptTokens: Math.ceil(message.length / 4),
-          completionTokens: Math.ceil(aiResponse.length / 4),
-          totalTokens: Math.ceil((message.length + aiResponse.length) / 4)
-        };
-        cost = { usd: 0, inr: 0 }; // HuggingFace is free
-
+        aiResponse = response.choices?.[0]?.message?.content || 'No response generated';
+        if (response.usage) {
+          reportedUsage = {
+            promptTokens: response.usage.prompt_tokens || 0,
+            completionTokens: response.usage.completion_tokens || 0,
+            totalTokens: response.usage.total_tokens || 0
+          };
+        }
       } else {
-        throw new Error('Unsupported AI provider');
+        throw new Error(`Unsupported AI provider: ${provider}`);
       }
-
-    } catch (error) {
-      // Log detailed provider error for diagnostics (don't leak internals to clients)
+    } catch (providerError) {
       console.error('AI Service Error:', {
-        message: error?.message || String(error),
-        provider: provider || (model && model.provider) || 'unknown',
-        stack: error?.stack
+        message: providerError?.message || String(providerError),
+        provider
       });
-
-      // Check if it's a rate limiting error specifically
-      if (error?.message?.includes('rate-limited') || error?.message?.includes('Too Many Requests') || error?.message?.includes('429')) {
-        const providerErr = new AppError('The selected AI model is experiencing high demand. We automatically tried backup models. Please refresh and try again, or select a different model.', 429);
-        providerErr.code = 'RATE_LIMITED';
-        providerErr.provider = provider || (model && model.provider) || 'AI provider';
-        providerErr.retryAfter = 30; // Suggest retry after 30 seconds
-        providerErr.suggestion = 'Try refreshing the page or selecting a different AI model';
-        return next(providerErr);
-      }
-
-      // Return a friendly, non-fatal error to the client with structured metadata so the frontend
-      // can surface a helpful message and optionally retry or fallback.
-      const providerName = provider || (model && model.provider) || 'AI provider';
-      // Include the actual error message for debugging purposes
-      const providerErr = new AppError(`AI provider (${providerName}) error: ${error.message}`, 503);
-      providerErr.code = 'PROVIDER_ERROR';
-      providerErr.provider = providerName;
-      return next(providerErr);
+      throw classifyProviderError(providerError, provider);
     }
 
-    // Calculate estimated tokens based on character count (conservative ~4 chars/token)
-    // This acts as a sanity check against under-reporting providers
-    const promptLen = message ? message.length : 0;
-    const completionLen = aiResponse ? aiResponse.length : 0;
-    const estimatedTokens = Math.ceil((promptLen + completionLen) / 4);
-    
-    // Get reported tokens from provider
-    const reportedTokens = usage.totalTokens || 0;
-    
-    // Use the GREATER of the two values to ensure fair deduction
-    // This handles 0, 1, or significantly undercounted tokens
-    let finalTokens = Math.max(reportedTokens, estimatedTokens);
-    
-    // Safety floor
-    if (finalTokens < 1) finalTokens = 1;
+    const cost = calculateMessageCost(reportedUsage.promptTokens, reportedUsage.completionTokens, effectiveModel);
 
-    console.log(`🔍 Token Usage Audit:
-      - Reported by Provider: ${reportedTokens}
-      - Estimated (chars/4): ${estimatedTokens}
-      - FINAL DEDUCTION: ${finalTokens} tokens`);
-      
-    // Update usage object for consistency if estimation won or reporting was missing
-    if (finalTokens > reportedTokens) {
-       usage.totalTokens = finalTokens;
-       // If reported tokens were missing/low, fill in the breakdown
-       if (reportedTokens <= 1) {
-           usage.promptTokens = Math.ceil(promptLen / 4);
-           usage.completionTokens = Math.ceil(completionLen / 4);
-       }
-    }
-
-    const actualTokensUsed = finalTokens;
-    
-    console.log(`🔍 Token Usage Debug:
-      - Reported tokens: ${usage.totalTokens}
-      - Actual tokens to deduct: ${actualTokensUsed}
-      - Model type: ${modelType}
-      - Prompt tokens: ${usage.promptTokens}
-      - Completion tokens: ${usage.completionTokens}`);
-    
-    // Deduct REAL token usage with retry logic for database conflicts
-    let currentUser;
-    let retryCount = 0;
-    const maxRetries = 3;
-    
-    while (retryCount < maxRetries) {
-      try {
-        currentUser = await require('../models/User').findById(userId);
-        
-        if (currentUser.tokens.balance < actualTokensUsed) {
-          // User doesn't have enough tokens for full cost — deduct what they have
-          console.warn(`⚠️ Token shortage: Request used ${actualTokensUsed} tokens, user has ${currentUser.tokens.balance} tokens`);
-          
-          if (currentUser.tokens.balance > 0) {
-            const remainingToDeduct = currentUser.tokens.balance;
-            const res = await currentUser.deductTokens(remainingToDeduct, modelType);
-            console.log(`💰 Deducted remaining ${res.deducted || remainingToDeduct} tokens from user ${userId}. Balance now: ${res.balance}`);
-          }
-          
-          console.log(`⚠️ User ${userId} has insufficient tokens but response will be delivered`);
-        } else {
-          // Deduct the actual token usage from the AI response
-          const res = await currentUser.deductTokens(actualTokensUsed, modelType);
-          console.log(`💰 Deducted ${res.deducted || actualTokensUsed} real tokens from user ${userId}. Remaining: ${res.balance}`);
-        }
-        break; // Success, exit retry loop
-        
-      } catch (deductError) {
-        retryCount++;
-        console.error(`Credits deduction error (attempt ${retryCount}/${maxRetries}):`, deductError.message || deductError);
-        
-        if (retryCount >= maxRetries) {
-          console.error(`❌ Failed to deduct tokens after ${maxRetries} attempts, continuing without deduction`);
-          break;
-        }
-        
-        await new Promise(resolve => setTimeout(resolve, 100 * retryCount));
-      }
-    }
-
-    // Refresh req.user to reflect the latest token and credits balance
-    try {
-      const refreshed = await require('../models/User').findById(userId);
-      if (refreshed && req.user) {
-        req.user.tokens = refreshed.tokens;
-        req.user.credits = refreshed.credits;
-      }
-    } catch (refreshErr) {
-      console.warn('Failed to refresh req.user after token deduction:', refreshErr?.message || refreshErr);
-    }
-
-    // Create AI response message with proper messageId
-    const aiMessageId = `msg_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-    console.log(`🤖 Creating AI message with sessionId: ${session.sessionId} for session _id: ${session._id}`);
-    
-    // Add small delay to ensure proper chronological order of messages
-    await new Promise(resolve => setTimeout(resolve, 10));
-    
-    const aiMessage = await ChatMessage.create({
-      sessionId: session.sessionId, // Use session.sessionId instead of session._id
+    const finalized = await finalizeTokenUsageAndPersist({
       userId,
-      messageId: aiMessageId,
-      role: 'assistant',
-      content: aiResponse,
-      model: {
-        id: finalModelId || modelId,
-        name: model ? model.name : ((finalModelId || modelId).split('/').pop() || finalModelId || modelId),
-        provider: model ? model.provider : 'OpenRouter'
-      },
-      usage: {
-        inputTokens: usage.promptTokens,
-        outputTokens: usage.completionTokens,
-        totalTokens: usage.totalTokens
-      },
-      tokensDeducted: actualTokensUsed, // Store actual tokens deducted based on real AI usage
-      modelType: modelType, // Store model type for analytics
-      responseTime: Date.now() - startTime,
-      status: 'completed',
-      metadata: {
-        temperature: options.temperature || 0.7,
-        maxTokens: options.max_tokens || 1000,
-        topP: options.top_p || 0.9,
-        userAgent: req.headers['user-agent'],
-        ipAddress: req.ip || req.connection.remoteAddress
-      }
+      req,
+      session,
+      isTurnCreator,
+      dbModel,
+      effectiveModel,
+      finalModelId,
+      provider,
+      modelType,
+      message,
+      aiResponse,
+      reportedUsage,
+      cost,
+      options,
+      startTime
     });
-
-    // Update session stats
-    session.messageCount += 2; // User message + AI response
-    session.lastMessageAt = new Date();
-    session.totalTokens += usage.totalTokens;
-    session.totalCost += cost.usd; // Store cost in USD
-    await session.save();
-
-    // Update user stats (with safe property access)
-    try {
-      if (!req.user.stats) {
-        req.user.stats = {
-          messagesGenerated: 0,
-          tokensUsed: 0,
-          totalCost: { usd: 0, inr: 0 },
-          loginCount: 0
-        };
-      }
-      if (!req.user.stats.totalCost) {
-        req.user.stats.totalCost = { usd: 0, inr: 0 };
-      }
-
-      req.user.stats.messagesGenerated += 1;
-      req.user.stats.tokensUsed += usage.totalTokens;
-      req.user.stats.totalCost.usd += cost.usd;
-      req.user.stats.totalCost.inr += cost.inr;
-      req.user.stats.lastActive = new Date();
-      await req.user.save({ validateBeforeSave: false });
-    } catch (statsError) {
-      console.error('Error updating user stats:', statsError.message);
-      // Don't fail the request if stats update fails
-    }
-
-    // NOTE: Token deduction already happened above using actualTokensUsed
-    // No duplicate deduction needed here
-
-    // Update model usage stats (guarded - model or metadata may be null for direct API calls)
-    try {
-      if (model) {
-        if (!model.metadata) model.metadata = {};
-        if (!model.metadata.popularity) model.metadata.popularity = { usage: 0 };
-        model.metadata.popularity.usage = (model.metadata.popularity.usage || 0) + 1;
-        await model.save({ validateBeforeSave: false });
-      } else {
-        // No model document available (direct API integration); skip model usage update
-        console.debug('No model document found - skipping model usage update');
-      }
-    } catch (metaErr) {
-      console.error('Failed to update model usage metadata:', metaErr?.message || metaErr);
-      // Don't fail the chat request because of metadata update problems
-    }
 
     res.status(200).json({
       status: 'success',
       data: {
         session: {
-          id: session._id,
-          title: session.title
+          id: finalized.updatedSession._id,
+          sessionId: finalized.updatedSession.sessionId,
+          title: finalized.updatedSession.title
         },
         userMessage: {
           id: userMessage._id,
+          messageId: userMessage.messageId,
           role: userMessage.role,
           content: userMessage.content,
+          attachments: userMessage.attachments,
           createdAt: userMessage.createdAt
         },
         aiMessage: {
-          id: aiMessage._id,
-          role: aiMessage.role,
-          content: aiMessage.content,
-          usage,
-          cost,
-          createdAt: aiMessage.createdAt
+          id: finalized.aiMessage._id,
+          messageId: finalized.aiMessage.messageId,
+          role: finalized.aiMessage.role,
+          content: finalized.aiMessage.content,
+          model: finalized.aiMessage.model,
+          usage: finalized.usage,
+          cost: {
+            inputCost: cost.inputCost,
+            outputCost: cost.outputCost,
+            totalCost: cost.totalCost,
+            currency: 'USD',
+            usd: cost.usd,
+            inr: cost.inr
+          },
+          responseTime: finalized.aiMessage.responseTime,
+          createdAt: finalized.aiMessage.createdAt
         },
         user: {
-          credits: req.user.credits, // Include updated credits in response
+          credits: finalized.refreshedUser.credits,
           tokens: {
-            balance: currentUser.tokens.balance, // Include updated token balance
-            used: actualTokensUsed // Tokens used in this request
+            balance: finalized.refreshedUser.tokens.balance,
+            freeTokens: finalized.refreshedUser.tokens.freeTokens,
+            paidTokens: finalized.refreshedUser.tokens.paidTokens,
+            totalUsed: finalized.refreshedUser.tokens.totalUsed,
+            used: finalized.actualTokensUsed
           }
         }
       }
     });
-
   } catch (error) {
-    console.error('❌ Chat API Error:', {
-      message: error.message,
-      stack: error.stack,
-      name: error.name,
-      requestBody: req.body,
-      userId: req.user?._id,
-      timestamp: new Date().toISOString()
+    if (session && userMessage && userMessage._id) {
+      try {
+        await ChatMessage.create({
+          sessionId: session.sessionId,
+          userId,
+          messageId: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}_failed`,
+          role: 'assistant',
+          content: error.message || 'Failed to generate response',
+          model: {
+            id: modelId,
+            name: effectiveModel?.name || modelId.split('/').pop() || modelId,
+            provider
+          },
+          status: 'failed',
+          error: {
+            message: error.message,
+            code: error.code || 'GENERATION_FAILED'
+          }
+        });
+      } catch (persistError) {
+        console.error('Failed to persist error state:', persistError.message);
+      }
+    }
+
+    next(error);
+  } finally {
+    releaseChatLock(userId, sessionId, modelId);
+  }
+};
+
+// @desc    Stream chat message via SSE
+// @route   POST /api/chat/stream
+// @access  Private
+const streamChatMessage = async (req, res, next) => {
+  const userId = req.user?._id;
+  const { message, modelId, sessionId, attachments = [], options = {} } = req.body;
+
+  if (!userId) {
+    return next(new AppError('User not authenticated', 401));
+  }
+  if (!message || !message.trim()) {
+    return next(new AppError('Message is required', 400));
+  }
+  if (!modelId) {
+    return next(new AppError('Model ID is required', 400));
+  }
+
+  const lockAcquired = acquireChatLock(userId, sessionId, modelId);
+  if (!lockAcquired) {
+    const lockErr = new AppError('Please wait for your previous request to this model to complete.', 429);
+    lockErr.code = 'RATE_LIMIT';
+    return next(lockErr);
+  }
+
+  let session = null;
+  let userMessage = null;
+  let dbModel = null;
+  let effectiveModel = null;
+  let provider = 'OpenRouter';
+  let user = null;
+  let sseStarted = false;
+  let clientAborted = false;
+  let heartbeatTimer = null;
+
+  const abortController = new AbortController();
+
+  try {
+    user = await User.findById(userId).populate('currentPlan');
+    if (!user) {
+      return next(new AppError('User not found', 404));
+    }
+    req.user = user;
+
+    if ((user.tokens?.balance ?? 0) <= 0) {
+      const tokenErr = new AppError(
+        `Insufficient tokens. You have ${user.tokens?.balance || 0} tokens available. Please add more tokens to continue.`,
+        402
+      );
+      tokenErr.code = 'INSUFFICIENT_TOKENS';
+      return next(tokenErr);
+    }
+
+    const dailyLimit = user.subscription?.limits?.requestsPerDay || 50;
+    const now = new Date();
+    const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const dailyUsage = await ChatMessage.countDocuments({
+      userId,
+      createdAt: { $gte: startOfDay }
     });
 
-    // Persist failed response to DB so it doesn't disappear on reload
-    // Only attempt if we have a session and user message to attach to
-    if (session && userMessage && userMessage._id) {
-       try {
-         await ChatMessage.create({
-           sessionId: session.sessionId,
-           userId,
-           messageId: `msg_${Date.now()}_failed`,
-           role: 'assistant',
-           content: error.message || "Failed to generate response",
-           model: {
-              id: modelId,
-              name: model ? model.name : (modelId.split('/').pop() || modelId),
-              provider: model ? model.provider : 'OpenRouter'
-           },
-           status: 'failed',
-           error: {
-             message: error.message,
-             code: error.code || 'GENERATION_FAILED'
-           },
-           metadata: {
-             error: error.message
-           }
-         });
-         console.log('💾 Saved failed response to DB');
-       } catch (persistError) {
-         console.error('Failed to persist error state:', persistError);
-       }
+    if (dailyUsage >= dailyLimit) {
+      const limitErr = new AppError('Daily request limit exceeded', 429);
+      limitErr.code = 'RATE_LIMIT';
+      return next(limitErr);
     }
 
-    // Always release the lock, even if there was an error
-    if (userId && message) {
-      releaseChatLock(userId, message);
+    const modelInfo = await resolveModelAndType(modelId);
+    dbModel = modelInfo.dbModel;
+    effectiveModel = modelInfo.effectiveModel;
+    const modelType = modelInfo.modelType;
+    provider = modelInfo.provider;
+
+    if (!user.canUseModel(modelType)) {
+      const payErr = new AppError(`Access denied. This ${modelType} model requires a suitable plan.`, 403);
+      payErr.code = 'PAYWALL';
+      payErr.requiredPlan = modelType === 'premium' ? 'enterprise' : (modelType === 'paid' ? 'pro' : 'free');
+      return next(payErr);
     }
-    
+
+    const normalizedAttachments = normalizeAttachments(attachments);
+    const turn = await resolveOrCreateSessionAndUserMessage({
+      userId,
+      sessionId,
+      message,
+      modelId,
+      effectiveModel,
+      normalizedAttachments,
+      req
+    });
+
+    session = turn.session;
+    userMessage = turn.userMessage;
+    const isTurnCreator = turn.isTurnCreator;
+
+    const messages = await prepareConversationMessages({
+      session,
+      userMessage,
+      message,
+      normalizedAttachments,
+      provider
+    });
+
+    // Begin SSE stream
+    sseStarted = true;
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        clientAborted = true;
+        abortController.abort(new Error('Client disconnected'));
+      }
+    });
+
+    heartbeatTimer = setInterval(() => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(': keepalive\n\n');
+      }
+    }, 15000);
+    heartbeatTimer.unref?.();
+
+    writeSseEvent(res, 'meta', {
+      session: {
+        id: session._id,
+        sessionId: session.sessionId,
+        title: session.title
+      },
+      userMessage: {
+        id: userMessage._id,
+        messageId: userMessage.messageId,
+        role: userMessage.role,
+        content: userMessage.content,
+        attachments: userMessage.attachments,
+        createdAt: userMessage.createdAt
+      },
+      modelId
+    });
+
+    const startTime = Date.now();
+    let finalModelId = modelId;
+    let streamResult = null;
+    let emittedAnyChunk = false;
+
+    const handleDelta = (delta) => {
+      if (clientAborted || res.writableEnded) return;
+      emittedAnyChunk = true;
+      writeSseEvent(res, 'chunk', { delta });
+    };
+
+    try {
+      if (provider === 'OpenRouter') {
+        const modelsToTry = modelType === 'free'
+          ? [modelId, ...FREE_MODEL_FALLBACKS.filter((m) => m !== modelId)]
+          : [modelId];
+
+        for (const tryModelId of modelsToTry) {
+          try {
+            streamResult = await openRouterService.createChatCompletionStream(
+              tryModelId,
+              messages,
+              {
+                temperature: options.temperature ?? 0.7,
+                max_tokens: options.max_tokens ?? 1000,
+                top_p: options.top_p ?? 0.9,
+                top_k: options.top_k,
+                frequency_penalty: options.frequency_penalty ?? 0,
+                presence_penalty: options.presence_penalty ?? 0
+              },
+              handleDelta,
+              abortController.signal
+            );
+            finalModelId = tryModelId;
+            break;
+          } catch (modelError) {
+            if (
+              clientAborted ||
+              emittedAnyChunk ||
+              !isRetryableProviderError(modelError) ||
+              tryModelId === modelsToTry[modelsToTry.length - 1]
+            ) {
+              throw modelError;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 300));
+          }
+        }
+      } else if (provider === 'Hugging Face') {
+        streamResult = await huggingFaceService.createChatCompletionStream(
+          modelId,
+          messages,
+          {
+            temperature: options.temperature ?? 0.7,
+            max_tokens: options.max_tokens ?? 1000,
+            top_p: options.top_p ?? 0.9
+          },
+          handleDelta,
+          abortController.signal
+        );
+      } else {
+        throw new Error(`Unsupported AI provider: ${provider}`);
+      }
+    } catch (providerError) {
+      if (clientAborted) {
+        return;
+      }
+      throw classifyProviderError(providerError, provider);
+    }
+
+    if (clientAborted) {
+      return;
+    }
+
+    const aiResponse = streamResult?.content || 'No response generated';
+    const reportedUsage = streamResult?.usage
+      ? {
+          promptTokens: streamResult.usage.prompt_tokens || 0,
+          completionTokens: streamResult.usage.completion_tokens || 0,
+          totalTokens: streamResult.usage.total_tokens || 0
+        }
+      : { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+
+    const cost = calculateMessageCost(reportedUsage.promptTokens, reportedUsage.completionTokens, effectiveModel);
+
+    const finalized = await finalizeTokenUsageAndPersist({
+      userId,
+      req,
+      session,
+      isTurnCreator,
+      dbModel,
+      effectiveModel,
+      finalModelId,
+      provider,
+      modelType,
+      message,
+      aiResponse,
+      reportedUsage,
+      cost,
+      options,
+      startTime
+    });
+
+    if (!clientAborted && !res.writableEnded) {
+      writeSseEvent(res, 'done', {
+        session: {
+          id: finalized.updatedSession._id,
+          sessionId: finalized.updatedSession.sessionId,
+          title: finalized.updatedSession.title
+        },
+        aiMessage: {
+          id: finalized.aiMessage._id,
+          messageId: finalized.aiMessage.messageId,
+          role: finalized.aiMessage.role,
+          content: finalized.aiMessage.content,
+          model: finalized.aiMessage.model,
+          usage: finalized.usage,
+          cost: {
+            inputCost: cost.inputCost,
+            outputCost: cost.outputCost,
+            totalCost: cost.totalCost,
+            currency: 'USD',
+            usd: cost.usd,
+            inr: cost.inr
+          },
+          responseTime: finalized.aiMessage.responseTime,
+          createdAt: finalized.aiMessage.createdAt
+        },
+        user: {
+          credits: finalized.refreshedUser.credits,
+          tokens: {
+            balance: finalized.refreshedUser.tokens.balance,
+            freeTokens: finalized.refreshedUser.tokens.freeTokens,
+            paidTokens: finalized.refreshedUser.tokens.paidTokens,
+            totalUsed: finalized.refreshedUser.tokens.totalUsed,
+            used: finalized.actualTokensUsed
+          }
+        }
+      });
+      res.end();
+    }
+  } catch (error) {
+    if (session && userMessage && userMessage._id && !clientAborted) {
+      try {
+        await ChatMessage.create({
+          sessionId: session.sessionId,
+          userId,
+          messageId: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}_failed`,
+          role: 'assistant',
+          content: error.message || 'Failed to generate response',
+          model: {
+            id: modelId,
+            name: effectiveModel?.name || modelId.split('/').pop() || modelId,
+            provider
+          },
+          status: 'failed',
+          error: {
+            message: error.message,
+            code: error.code || 'GENERATION_FAILED'
+          }
+        });
+      } catch (persistError) {
+        console.error('Failed to persist stream error state:', persistError.message);
+      }
+    }
+
+    if (sseStarted) {
+      if (!clientAborted && !res.writableEnded) {
+        writeSseEvent(res, 'error', {
+          code: error.code || 'PROVIDER_ERROR',
+          message: error.message || 'Streaming failed',
+          requiredPlan: error.requiredPlan,
+          provider: error.provider || provider,
+          user: buildSafeUserSnapshot(user || req.user)
+        });
+        res.end();
+      }
+      return;
+    }
+
     next(error);
+  } finally {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+    }
+    releaseChatLock(userId, sessionId, modelId);
   }
 };
 
@@ -893,26 +1195,27 @@ const sendChatMessage = async (req, res, next) => {
 // @access  Private
 const getChatSessions = async (req, res, next) => {
   try {
-    const { page = 1, limit = 20 } = req.query;
+    const pageNum = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limitNum = Math.max(1, Math.min(100, parseInt(req.query.limit, 10) || 20));
     const userId = req.user._id;
+    const skip = (pageNum - 1) * limitNum;
 
-    const skip = (parseInt(page) - 1) * parseInt(limit);
-    
-    // Use lastMessageAt and don't populate modelId (doesn't exist in schema)
-    const sessions = await ChatSession.find({ userId })
-      .sort({ lastMessageAt: -1 })
-      .skip(skip)
-      .limit(parseInt(limit));
+    const [sessions, total] = await Promise.all([
+      ChatSession.find({ userId })
+        .sort({ lastMessageAt: -1 })
+        .skip(skip)
+        .limit(limitNum),
+      ChatSession.countDocuments({ userId })
+    ]);
 
-    const total = await ChatSession.countDocuments({ userId });
-    const totalPages = Math.ceil(total / limit);
+    const totalPages = Math.ceil(total / limitNum);
 
     res.status(200).json({
       status: 'success',
       results: sessions.length,
       pagination: {
-        page: parseInt(page),
-        limit: parseInt(limit),
+        page: pageNum,
+        limit: limitNum,
         total,
         totalPages
       },
@@ -931,60 +1234,27 @@ const getChatSessions = async (req, res, next) => {
 const getChatSession = async (req, res, next) => {
   try {
     const { sessionId } = req.params;
-    const { page = 1, limit = 50 } = req.query;
+    const pageNum = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limitNum = Math.max(1, Math.min(200, parseInt(req.query.limit, 10) || 50));
     const userId = req.user._id;
 
-    console.log('getChatSession called with:', { sessionId, userId: userId.toString() });
-
-    // Get session - try both sessionId field and _id field for compatibility
-    let session = await ChatSession.findOne({ sessionId, userId });
-    
-    console.log('First lookup (by sessionId field):', session ? 'FOUND' : 'NOT FOUND');
-    
-    // If not found by sessionId, try by _id (in case sessionId is actually the MongoDB _id)
-    if (!session) {
-      try {
-        const mongoose = require('mongoose');
-        // Convert sessionId to ObjectId if it's a valid ObjectId string
-        const sessionObjectId = mongoose.Types.ObjectId.isValid(sessionId) 
-          ? new mongoose.Types.ObjectId(sessionId) 
-          : null;
-          
-        if (sessionObjectId) {
-          session = await ChatSession.findOne({ _id: sessionObjectId, userId });
-          console.log('Second lookup (by _id field):', session ? 'FOUND' : 'NOT FOUND');
-        } else {
-          console.log('sessionId is not a valid ObjectId:', sessionId);
-        }
-      } catch (error) {
-        console.log('Second lookup failed:', error.message);
-      }
-    }
-
+    const session = await ChatSession.findUserSession(sessionId, userId);
     if (!session) {
       return next(new AppError('Chat session not found', 404));
     }
 
-    // Get messages with pagination - use the session's sessionId field
-    const skip = (parseInt(page) - 1) * parseInt(limit);
+    const skip = (pageNum - 1) * limitNum;
     const sessionIdentifier = session.sessionId || session._id.toString();
-    
-    console.log('Looking for messages with sessionId:', sessionIdentifier);
-    console.log('Session details:', { 
-      _id: session._id.toString(), 
-      sessionId: session.sessionId,
-      title: session.title
-    });
-    
-    const messages = await ChatMessage.find({ sessionId: sessionIdentifier })
-      .sort({ createdAt: 1 })
-      .skip(skip)
-      .limit(parseInt(limit));
 
-    console.log(`Found ${messages.length} messages for session ${sessionIdentifier}`);
-    
-    const totalMessages = await ChatMessage.countDocuments({ sessionId: sessionIdentifier });
-    const totalPages = Math.ceil(totalMessages / limit);
+    const [messages, totalMessages] = await Promise.all([
+      ChatMessage.find({ sessionId: sessionIdentifier })
+        .sort({ createdAt: 1 })
+        .skip(skip)
+        .limit(limitNum),
+      ChatMessage.countDocuments({ sessionId: sessionIdentifier })
+    ]);
+
+    const totalPages = Math.ceil(totalMessages / limitNum);
 
     res.status(200).json({
       status: 'success',
@@ -992,8 +1262,8 @@ const getChatSession = async (req, res, next) => {
         session,
         messages,
         pagination: {
-          page: parseInt(page),
-          limit: parseInt(limit),
+          page: pageNum,
+          limit: limitNum,
           total: totalMessages,
           totalPages
         }
@@ -1013,14 +1283,14 @@ const updateChatSession = async (req, res, next) => {
     const { title, settings } = req.body;
     const userId = req.user._id;
 
-    const session = await ChatSession.findOne({ _id: sessionId, userId });
+    const session = await ChatSession.findUserSession(sessionId, userId);
     if (!session) {
       return next(new AppError('Chat session not found', 404));
     }
 
-    // Update allowed fields
-    if (title) session.title = title;
-    if (settings) {
+    if (title !== undefined) session.title = title;
+    if (settings && typeof settings === 'object') {
+      session.settings = session.settings || {};
       if (settings.temperature !== undefined) session.settings.temperature = settings.temperature;
       if (settings.maxTokens !== undefined) session.settings.maxTokens = settings.maxTokens;
       if (settings.topP !== undefined) session.settings.topP = settings.topP;
@@ -1047,16 +1317,13 @@ const deleteChatSession = async (req, res, next) => {
     const { sessionId } = req.params;
     const userId = req.user._id;
 
-    const session = await ChatSession.findOne({ _id: sessionId, userId });
+    const session = await ChatSession.findUserSession(sessionId, userId);
     if (!session) {
       return next(new AppError('Chat session not found', 404));
     }
 
-    // Delete all messages in the session using the session's sessionId field
-    await ChatMessage.deleteMany({ sessionId: session.sessionId });
-
-    // Delete the session
-    await ChatSession.findByIdAndDelete(sessionId);
+    await ChatMessage.deleteMany({ sessionId: session.sessionId, userId });
+    await ChatSession.findByIdAndDelete(session._id);
 
     res.status(204).json({
       status: 'success',
@@ -1075,17 +1342,21 @@ const deleteMessage = async (req, res, next) => {
     const { messageId } = req.params;
     const userId = req.user._id;
 
-    const message = await ChatMessage.findOne({ _id: messageId, userId });
+    let message = await ChatMessage.findOne({ messageId, userId });
+    if (!message && mongoose.Types.ObjectId.isValid(messageId)) {
+      message = await ChatMessage.findOne({ _id: messageId, userId });
+    }
+
     if (!message) {
       return next(new AppError('Message not found', 404));
     }
 
-    await ChatMessage.findByIdAndDelete(messageId);
+    await ChatMessage.findByIdAndDelete(message._id);
 
-    // Update session message count
-    await ChatSession.findByIdAndUpdate(message.sessionId, {
-      $inc: { messageCount: -1 }
-    });
+    await ChatSession.findOneAndUpdate(
+      { sessionId: message.sessionId, userId },
+      { $inc: { messageCount: -1 } }
+    );
 
     res.status(204).json({
       status: 'success',
@@ -1103,18 +1374,51 @@ const getChatStats = async (req, res, next) => {
   try {
     const userId = req.user._id;
 
-    const stats = await ChatSession.aggregate([
-      { $match: { userId } },
-      {
-        $group: {
-          _id: null,
-          totalSessions: { $sum: 1 },
-          totalMessages: { $sum: '$messageCount' },
-          totalTokens: { $sum: '$totalTokensUsed' },
-          totalCostUSD: { $sum: '$totalCost.usd' },
-          totalCostINR: { $sum: '$totalCost.inr' }
+    const [stats, modelUsage] = await Promise.all([
+      ChatSession.aggregate([
+        { $match: { userId } },
+        {
+          $group: {
+            _id: null,
+            totalSessions: { $sum: 1 },
+            totalMessages: { $sum: '$messageCount' },
+            totalTokens: { $sum: '$totalTokens' },
+            totalCostUSD: { $sum: '$totalCost' },
+            totalCostINR: { $sum: { $multiply: ['$totalCost', 83] } }
+          }
         }
-      }
+      ]),
+      ChatMessage.aggregate([
+        { $match: { userId, role: 'assistant' } },
+        {
+          $group: {
+            _id: '$model.id',
+            count: { $sum: 1 },
+            totalTokens: { $sum: '$usage.totalTokens' },
+            totalCost: { $sum: '$cost.totalCost' }
+          }
+        },
+        {
+          $lookup: {
+            from: 'aimodels',
+            localField: '_id',
+            foreignField: 'modelId',
+            as: 'model'
+          }
+        },
+        {
+          $project: {
+            modelId: '$_id',
+            modelName: { $arrayElemAt: ['$model.name', 0] },
+            provider: { $arrayElemAt: ['$model.provider', 0] },
+            count: 1,
+            totalTokens: 1,
+            totalCost: 1
+          }
+        },
+        { $sort: { count: -1 } },
+        { $limit: 10 }
+      ])
     ]);
 
     const result = stats[0] || {
@@ -1124,39 +1428,6 @@ const getChatStats = async (req, res, next) => {
       totalCostUSD: 0,
       totalCostINR: 0
     };
-
-    // Get usage by model
-    const modelUsage = await ChatMessage.aggregate([
-      { $match: { userId } },
-      {
-        $group: {
-          _id: '$modelId',
-          count: { $sum: 1 },
-          totalTokens: { $sum: '$usage.totalTokens' },
-          totalCost: { $sum: '$cost.usd' }
-        }
-      },
-      {
-        $lookup: {
-          from: 'aimodels',
-          localField: '_id',
-          foreignField: 'modelId',
-          as: 'model'
-        }
-      },
-      {
-        $project: {
-          modelId: '$_id',
-          modelName: { $arrayElemAt: ['$model.name', 0] },
-          provider: { $arrayElemAt: ['$model.provider', 0] },
-          count: 1,
-          totalTokens: 1,
-          totalCost: 1
-        }
-      },
-      { $sort: { count: -1 } },
-      { $limit: 10 }
-    ]);
 
     res.status(200).json({
       status: 'success',
@@ -1170,14 +1441,71 @@ const getChatStats = async (req, res, next) => {
   }
 };
 
+const groupMessagesIntoTurns = (messages = []) => {
+  const conversationTurns = [];
+  let currentTurn = null;
+
+  for (const message of messages) {
+    if (message.role === 'user') {
+      if (currentTurn) {
+        conversationTurns.push(currentTurn);
+      }
+      currentTurn = {
+        user: {
+          id: message._id,
+          messageId: message.messageId,
+          content: message.content,
+          attachments: message.attachments,
+          timestamp: message.createdAt
+        },
+        assistant: null,
+        modelResponses: []
+      };
+    } else if (message.role === 'assistant') {
+      if (!currentTurn) {
+        currentTurn = {
+          user: null,
+          assistant: null,
+          modelResponses: []
+        };
+      }
+      const formattedAssistant = {
+        id: message._id,
+        messageId: message.messageId,
+        content: message.content,
+        model: message.model?.id || message.modelId,
+        modelInfo: message.model,
+        usage: message.usage,
+        cost: message.cost,
+        responseTime: message.responseTime,
+        status: message.status,
+        error: message.error,
+        timestamp: message.createdAt
+      };
+      currentTurn.modelResponses.push(formattedAssistant);
+      if (!currentTurn.assistant) {
+        currentTurn.assistant = formattedAssistant;
+      }
+    }
+  }
+
+  if (currentTurn) {
+    conversationTurns.push(currentTurn);
+  }
+
+  return conversationTurns;
+};
+
 // @desc    Get chat messages for a session (query param approach)
 // @route   GET /api/chat/messages?sessionId=...
 // @access  Private
 const getChatMessages = async (req, res, next) => {
   try {
-    const { sessionId, limit = 50, page = 1 } = req.query;
-    const userId = req.user._id; // Get authenticated user ID
-    
+    const { sessionId } = req.query;
+    const pageNum = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limitNum = Math.max(1, Math.min(200, parseInt(req.query.limit, 10) || 50));
+    const userId = req.user._id;
+
     if (!sessionId) {
       return res.status(400).json({
         success: false,
@@ -1185,32 +1513,9 @@ const getChatMessages = async (req, res, next) => {
       });
     }
 
-    console.log('getChatMessages called with:', { sessionId, userId: userId.toString(), limit, page });
-
-    // First, find the session to get the correct sessionId and verify ownership
-    // sessionId parameter could be either the sessionId field or the MongoDB _id
-    let session = null;
-    
-    // Try to find by sessionId field first (with user ownership check)
-    session = await ChatSession.findOne({ sessionId, userId });
-    console.log('Session lookup by sessionId field:', session ? 'FOUND' : 'NOT FOUND');
-    
-    // If not found, try by MongoDB _id (with user ownership check)
-    if (!session) {
-      try {
-        const mongoose = require('mongoose');
-        if (mongoose.Types.ObjectId.isValid(sessionId)) {
-          const sessionObjectId = new mongoose.Types.ObjectId(sessionId);
-          session = await ChatSession.findOne({ _id: sessionObjectId, userId });
-          console.log('Session lookup by _id:', session ? 'FOUND' : 'NOT FOUND');
-        }
-      } catch (error) {
-        console.log('Failed to lookup by _id:', error.message);
-      }
-    }
+    const session = await ChatSession.findUserSession(sessionId, userId);
 
     if (!session) {
-      console.log(`No session found for identifier: ${sessionId}`);
       return res.status(200).json({
         success: true,
         sessionId,
@@ -1219,21 +1524,18 @@ const getChatMessages = async (req, res, next) => {
       });
     }
 
-    // Use the actual sessionId from the session document
     const actualSessionId = session.sessionId;
-    console.log(`Session found. Using sessionId: ${actualSessionId} for message lookup`);
+    const skip = (pageNum - 1) * limitNum;
 
-    // Find messages by the actual sessionId
-    const skip = (parseInt(page) - 1) * parseInt(limit);
-    const messages = await ChatMessage.find({ sessionId: actualSessionId })
-      .sort({ createdAt: 1 })
-      .skip(skip)
-      .limit(parseInt(limit));
-
-    console.log(`Found ${messages.length} messages for sessionId: ${actualSessionId}`);
+    const [messages, totalMessages] = await Promise.all([
+      ChatMessage.find({ sessionId: actualSessionId })
+        .sort({ createdAt: 1 })
+        .skip(skip)
+        .limit(limitNum),
+      ChatMessage.countDocuments({ sessionId: actualSessionId })
+    ]);
 
     if (messages.length === 0) {
-      console.log(`No messages found for sessionId: ${actualSessionId}`);
       return res.status(200).json({
         success: true,
         sessionId,
@@ -1242,43 +1544,7 @@ const getChatMessages = async (req, res, next) => {
       });
     }
 
-    // Group messages into conversation turns maintaining proper order
-    const conversationTurns = [];
-    let currentTurn = null;
-    
-    for (const message of messages) {
-      if (message.role === 'user') {
-        // Start a new turn
-        if (currentTurn) {
-          conversationTurns.push(currentTurn);
-        }
-        currentTurn = {
-          user: {
-            id: message._id,
-            content: message.content,
-            timestamp: message.createdAt
-          },
-          assistant: null
-        };
-      } else if (message.role === 'assistant' && currentTurn) {
-        // Add assistant response to current turn
-        currentTurn.assistant = {
-          id: message._id,
-          content: message.content,
-          model: message.model?.id || message.modelId,
-          usage: message.usage,
-          cost: message.cost,
-          timestamp: message.createdAt
-        };
-      }
-    }
-    
-    // Add the last turn if it exists
-    if (currentTurn) {
-      conversationTurns.push(currentTurn);
-    }
-
-    const totalMessages = await ChatMessage.countDocuments({ sessionId: actualSessionId });
+    const conversationTurns = groupMessagesIntoTurns(messages);
 
     res.status(200).json({
       success: true,
@@ -1286,22 +1552,32 @@ const getChatMessages = async (req, res, next) => {
       conversationTurns,
       totalMessages
     });
-
   } catch (error) {
-    console.error('getChatMessages error:', error);
+    console.error('getChatMessages error:', error.message);
     next(error);
   }
 };
 
 // Routes
 router.post('/', chatRateLimit, validateChatMessage, sendChatMessage);
-router.post('/sessions', authenticateToken, createChatThread);
-router.get('/sessions', authenticateToken, validatePagination, getChatSessions);
-router.get('/sessions/:sessionId', authenticateToken, getChatSession);
-router.get('/messages', authenticateToken, getChatMessages); // Add the missing messages route
-router.patch('/sessions/:sessionId', authenticateToken, updateChatSession);
-router.delete('/sessions/:sessionId', authenticateToken, deleteChatSession);
-router.delete('/messages/:messageId', authenticateToken, deleteMessage);
-router.get('/stats', authenticateToken, getChatStats);
+router.post('/stream', chatRateLimit, validateChatMessage, streamChatMessage);
+router.post('/sessions', validateChatThread, createChatThread);
+router.get('/sessions', validatePagination, getChatSessions);
+router.get('/sessions/:sessionId', getChatSession);
+router.get('/messages', getChatMessages);
+router.patch('/sessions/:sessionId', updateChatSession);
+router.delete('/sessions/:sessionId', deleteChatSession);
+router.delete('/messages/:messageId', deleteMessage);
+router.get('/stats', getChatStats);
+
+router.helpers = {
+  formatSseEvent,
+  calculateMessageCost,
+  groupMessagesIntoTurns,
+  buildLockKey,
+  acquireChatLock,
+  releaseChatLock,
+  buildMessageContent
+};
 
 module.exports = router;

@@ -1,9 +1,9 @@
 const express = require('express');
-const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const User = require('../models/User');
 const ChatSession = require('../models/ChatSession');
 const ChatMessage = require('../models/ChatMessage');
+const AIModel = require('../models/AIModel');
 const { AppError } = require('../middleware/errorHandler');
 const { 
   validateProfileUpdate, 
@@ -18,7 +18,7 @@ const router = express.Router();
 // @access  Private
 const getUserProfile = async (req, res, next) => {
   try {
-    const user = await User.findById(req.user._id);
+    const user = await User.findById(req.user._id).populate('currentPlan');
     if (!user) {
       return next(new AppError('User not found', 404));
     }
@@ -50,6 +50,7 @@ const updateUserProfile = async (req, res, next) => {
     if (name) user.name = name;
     if (bio !== undefined) user.bio = bio;
     if (preferences) {
+      user.preferences = user.preferences || {};
       if (preferences.theme) user.preferences.theme = preferences.theme;
       if (preferences.language) user.preferences.language = preferences.language;
       if (preferences.notifications !== undefined) {
@@ -113,10 +114,10 @@ const getUserStats = async (req, res, next) => {
             _id: null,
             totalSessions: { $sum: 1 },
             totalMessages: { $sum: '$messageCount' },
-            totalTokens: { $sum: '$totalTokensUsed' },
-            totalCostUSD: { $sum: '$totalCost.usd' },
-            totalCostINR: { $sum: '$totalCost.inr' },
-            avgTokensPerSession: { $avg: '$totalTokensUsed' },
+            totalTokens: { $sum: '$totalTokens' },
+            totalCostUSD: { $sum: '$totalCost' },
+            totalCostINR: { $sum: { $multiply: ['$totalCost', 83] } },
+            avgTokensPerSession: { $avg: '$totalTokens' },
             avgMessagesPerSession: { $avg: '$messageCount' }
           }
         }
@@ -133,10 +134,10 @@ const getUserStats = async (req, res, next) => {
         },
         {
           $group: {
-            _id: '$modelId',
+            _id: '$model.id',
             count: { $sum: 1 },
             totalTokens: { $sum: '$usage.totalTokens' },
-            totalCost: { $sum: '$cost.usd' },
+            totalCost: { $sum: '$cost.totalCost' },
             avgTokensPerMessage: { $avg: '$usage.totalTokens' }
           }
         },
@@ -180,7 +181,7 @@ const getUserStats = async (req, res, next) => {
             },
             messages: { $sum: 1 },
             tokens: { $sum: '$usage.totalTokens' },
-            cost: { $sum: '$cost.usd' }
+            cost: { $sum: '$cost.totalCost' }
           }
         },
         {
@@ -228,12 +229,18 @@ const getUserStats = async (req, res, next) => {
 // @access  Private
 const toggleFavoriteModel = async (req, res, next) => {
   try {
-    const { modelId } = req.params;
+    const modelId = decodeURIComponent(req.params.modelId || '');
+    if (!modelId) {
+      return next(new AppError('Model ID is required', 400));
+    }
     const user = await User.findById(req.user._id);
 
     if (!user) {
       return next(new AppError('User not found', 404));
     }
+
+    user.preferences = user.preferences || {};
+    user.preferences.favoriteModels = user.preferences.favoriteModels || [];
 
     const favoriteIndex = user.preferences.favoriteModels.indexOf(modelId);
     let action;
@@ -276,9 +283,8 @@ const getFavoriteModels = async (req, res, next) => {
     }
 
     // Get detailed model information
-    const AIModel = require('../models/AIModel');
     const favoriteModels = await AIModel.find({
-      modelId: { $in: user.preferences.favoriteModels }
+      modelId: { $in: user.preferences?.favoriteModels || [] }
     }).select('modelId name provider description category pricing capabilities');
 
     res.status(200).json({
@@ -309,9 +315,10 @@ const generateApiKey = async (req, res, next) => {
       return next(new AppError('Maximum 5 API keys allowed', 400));
     }
 
-    // Generate API key
-    const apiKey = crypto.randomBytes(32).toString('hex');
-    const hashedKey = crypto.createHash('sha256').update(apiKey).digest('hex');
+    // Generate API key and store SHA-256 hash of full key
+    const rawKey = crypto.randomBytes(32).toString('hex');
+    const fullApiKey = `aipasta_${rawKey}`;
+    const hashedKey = crypto.createHash('sha256').update(fullApiKey).digest('hex');
 
     // Calculate expiration date
     let expiresAt = null;
@@ -336,7 +343,7 @@ const generateApiKey = async (req, res, next) => {
       key: hashedKey,
       permissions,
       expiresAt,
-      lastUsed: null,
+      lastUsedAt: null,
       isActive: true
     });
 
@@ -346,7 +353,7 @@ const generateApiKey = async (req, res, next) => {
       status: 'success',
       message: 'API key generated successfully',
       data: {
-        apiKey: `aipasta_${apiKey}`, // Only show once
+        apiKey: fullApiKey, // Only show once
         keyInfo: {
           name,
           permissions,
@@ -376,8 +383,8 @@ const listApiKeys = async (req, res, next) => {
       name: key.name,
       permissions: key.permissions,
       expiresAt: key.expiresAt,
-      lastUsed: key.lastUsed,
-      isActive: key.isActive,
+      lastUsed: key.lastUsedAt || null,
+      isActive: key.isActive !== false,
       createdAt: key.createdAt
     }));
 
@@ -456,13 +463,22 @@ const exportUserData = async (req, res, next) => {
 // @access  Private
 const deleteUserAccount = async (req, res, next) => {
   try {
-    const { password } = req.body;
+    const { password, confirmDelete } = req.body || {};
     const userId = req.user._id;
 
-    // Verify password
     const user = await User.findById(userId).select('+password');
-    if (!user || !(await user.correctPassword(password, user.password))) {
-      return next(new AppError('Incorrect password', 401));
+    if (!user) {
+      return next(new AppError('User not found', 404));
+    }
+
+    if (user.authProvider === 'google' || !user.password) {
+      if (confirmDelete !== 'DELETE') {
+        return next(new AppError('Please confirm account deletion by passing confirmDelete: "DELETE"', 400));
+      }
+    } else {
+      if (!password || !(await user.correctPassword(password, user.password))) {
+        return next(new AppError('Incorrect password', 401));
+      }
     }
 
     // Delete all user data
@@ -485,7 +501,7 @@ const deleteUserAccount = async (req, res, next) => {
 router.get('/profile', getUserProfile);
 router.patch('/profile', validateProfileUpdate, updateUserProfile);
 router.get('/stats', getUserStats);
-router.post('/favorites/:modelId', toggleFavoriteModel);
+router.post('/favorites/:modelId(*)', toggleFavoriteModel);
 router.get('/favorites', getFavoriteModels);
 router.post('/api-keys', validateApiKeyGeneration, generateApiKey);
 router.get('/api-keys', listApiKeys);

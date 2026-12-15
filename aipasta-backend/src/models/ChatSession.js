@@ -45,6 +45,11 @@ const chatSessionSchema = new mongoose.Schema({
     ipAddress: String,
     language: String
   },
+  settings: {
+    temperature: Number,
+    maxTokens: Number,
+    topP: Number
+  },
   lastMessageAt: {
     type: Date,
     default: Date.now
@@ -62,5 +67,15 @@ chatSessionSchema.index({ userId: 1, createdAt: -1 });
 chatSessionSchema.index({ sessionId: 1 });
 chatSessionSchema.index({ lastMessageAt: -1 });
 chatSessionSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+
+// Helper to look up a session owned by user via either sessionId or Mongo _id
+chatSessionSchema.statics.findUserSession = async function(identifier, userId) {
+  if (!identifier || !userId) return null;
+  let session = await this.findOne({ sessionId: identifier, userId });
+  if (!session && mongoose.Types.ObjectId.isValid(identifier)) {
+    session = await this.findOne({ _id: new mongoose.Types.ObjectId(identifier), userId });
+  }
+  return session;
+};
 
 module.exports = mongoose.model('ChatSession', chatSessionSchema);

@@ -1,22 +1,42 @@
 const express = require('express');
+const crypto = require('crypto');
+const mongoose = require('mongoose');
 const User = require('../models/User');
 const ChatSession = require('../models/ChatSession');
 const ChatMessage = require('../models/ChatMessage');
 const AIModel = require('../models/AIModel');
+const Plan = require('../models/Plan');
 const { AppError } = require('../middleware/errorHandler');
-const { requireAdmin } = require('../middleware/auth');
+const { authenticateToken, requireAdmin } = require('../middleware/auth');
 const { validateUserUpdate, validatePagination } = require('../middleware/validation');
 
 const router = express.Router();
 
+const escapeRegExp = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const ALLOWED_USER_SORT_FIELDS = ['createdAt', 'name', 'email', 'role', 'isActive', 'lastLoginAt', 'credits'];
+
 // @desc    Create initial admin user (no auth required for first setup)
 // @route   POST /api/admin/create-initial-admin
-// @access  Public (but only works if no admin exists)
+// @access  Public (only works when 0 admins exist AND non-production or valid ADMIN_BOOTSTRAP_SECRET header)
 const createInitialAdmin = async (req, res, next) => {
   try {
+    if (process.env.NODE_ENV === 'production') {
+      const expectedSecret = process.env.ADMIN_BOOTSTRAP_SECRET;
+      const providedSecret = req.headers['x-admin-bootstrap-secret'];
+
+      if (!expectedSecret || !providedSecret || typeof providedSecret !== 'string') {
+        return next(new AppError('Admin bootstrap is disabled in production without a valid bootstrap secret', 403));
+      }
+
+      const expectedBuf = Buffer.from(expectedSecret, 'utf8');
+      const providedBuf = Buffer.from(providedSecret, 'utf8');
+      if (expectedBuf.length !== providedBuf.length || !crypto.timingSafeEqual(expectedBuf, providedBuf)) {
+        return next(new AppError('Invalid admin bootstrap secret', 403));
+      }
+    }
+
     // Check if any admin user already exists
     const existingAdmin = await User.findOne({ role: 'admin' });
-    
     if (existingAdmin) {
       return res.status(400).json({
         status: 'error',
@@ -25,37 +45,39 @@ const createInitialAdmin = async (req, res, next) => {
     }
 
     const { email, password, name } = req.body;
-    
-    // Validate required fields
-    if (!email || !password) {
+
+    if (!email || !password || typeof password !== 'string' || password.length < 8) {
       return res.status(400).json({
         status: 'error',
-        message: 'Email and password are required'
+        message: 'Valid email and password (minimum 8 characters) are required'
       });
     }
 
-    // Create admin user
     const adminUser = new User({
-      email: email,
-      password: password, // Pre-save middleware will hash this
+      email,
+      password,
       name: name || 'Admin User',
       role: 'admin',
       authProvider: 'local',
       isActive: true,
+      credits: 10000,
       tokens: {
         balance: 10000,
-        used: 0,
-        lastUpdated: new Date()
+        freeTokens: 10000,
+        paidTokens: 0,
+        totalUsed: 0
       },
       preferences: {
         theme: 'light',
-        language: 'en',
-        notifications: true
+        language: 'en'
       },
       usage: {
         totalRequests: 0,
-        totalTokensUsed: 0,
-        lastUsed: new Date()
+        totalTokens: 0,
+        totalCost: 0
+      },
+      stats: {
+        lastActive: new Date()
       }
     });
 
@@ -74,16 +96,16 @@ const createInitialAdmin = async (req, res, next) => {
         }
       }
     });
-
   } catch (error) {
     next(new AppError(`Error creating admin user: ${error.message}`, 500));
   }
 };
 
-// Public route for initial admin creation (before middleware)
+// Public route for initial admin creation (before auth & admin middleware)
 router.post('/create-initial-admin', createInitialAdmin);
 
-// Apply admin middleware to all other routes
+// Apply authentication and admin middleware to all other routes
+router.use(authenticateToken);
 router.use(requireAdmin);
 
 // @desc    Get admin dashboard stats
@@ -163,22 +185,29 @@ const getAdminStats = async (req, res, next) => {
                   _id: null,
                   avgDuration: {
                     $avg: {
-                      $subtract: ['$lastActivity', '$createdAt']
+                      $subtract: ['$lastMessageAt', '$createdAt']
                     }
                   }
                 }
               }
             ],
             byModel: [
-              { $group: { _id: '$modelId', count: { $sum: 1 } } },
+              { $unwind: '$models' },
+              { $group: { _id: '$models.id', count: { $sum: '$models.usageCount' } } },
               { $sort: { count: -1 } },
               { $limit: 10 }
             ],
             totalTokensUsed: [
-              { $group: { _id: null, total: { $sum: '$totalTokensUsed' } } }
+              { $group: { _id: null, total: { $sum: '$totalTokens' } } }
             ],
             totalCost: [
-              { $group: { _id: null, usd: { $sum: '$totalCost.usd' }, inr: { $sum: '$totalCost.inr' } } }
+              {
+                $group: {
+                  _id: null,
+                  usd: { $sum: '$totalCost' },
+                  inr: { $sum: { $multiply: ['$totalCost', 83] } }
+                }
+              }
             ]
           }
         }
@@ -259,7 +288,7 @@ const getAdminStats = async (req, res, next) => {
         .populate('userId', 'name email')
         .sort({ createdAt: -1 })
         .limit(20)
-        .select('userId modelId role content createdAt usage cost')
+        .select('userId model role content createdAt usage cost')
     ]);
 
     // Format the response
@@ -316,53 +345,55 @@ const getAdminStats = async (req, res, next) => {
 // @access  Private (Admin only)
 const getAllUsers = async (req, res, next) => {
   try {
-    const { 
-      page = 1, 
-      limit = 20, 
-      search, 
-      role, 
+    const {
+      search,
+      role,
       status,
       sortBy = 'createdAt',
       sortOrder = 'desc'
     } = req.query;
 
+    const pageNum = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limitNum = Math.max(1, Math.min(100, parseInt(req.query.limit, 10) || 20));
+
     // Build filter
     const filter = {};
-    
+
     if (search) {
+      const safeRegex = new RegExp(escapeRegExp(search), 'i');
       filter.$or = [
-        { name: { $regex: new RegExp(search, 'i') } },
-        { email: { $regex: new RegExp(search, 'i') } }
+        { name: { $regex: safeRegex } },
+        { email: { $regex: safeRegex } }
       ];
     }
-    
+
     if (role) filter.role = role;
     if (status === 'active') filter.isActive = true;
     if (status === 'inactive') filter.isActive = false;
 
-    // Build sort
-    const sort = {};
-    sort[sortBy] = sortOrder === 'desc' ? -1 : 1;
+    // Build sort with field whitelist
+    const safeSortField = ALLOWED_USER_SORT_FIELDS.includes(sortBy) ? sortBy : 'createdAt';
+    const sort = { [safeSortField]: sortOrder === 'asc' ? 1 : -1 };
 
-    const skip = (parseInt(page) - 1) * parseInt(limit);
-    
+    const skip = (pageNum - 1) * limitNum;
+
     const [users, total] = await Promise.all([
       User.find(filter)
         .sort(sort)
         .skip(skip)
-        .limit(parseInt(limit))
+        .limit(limitNum)
         .select('-password'),
       User.countDocuments(filter)
     ]);
 
-    const totalPages = Math.ceil(total / limit);
+    const totalPages = Math.ceil(total / limitNum);
 
     res.status(200).json({
       status: 'success',
       results: users.length,
       pagination: {
-        page: parseInt(page),
-        limit: parseInt(limit),
+        page: pageNum,
+        limit: limitNum,
         total,
         totalPages
       },
@@ -382,19 +413,19 @@ const getUserDetails = async (req, res, next) => {
   try {
     const { userId } = req.params;
 
-    const user = await User.findById(userId).select('-password');
+    const user = await User.findById(userId).select('-password').populate('currentPlan');
     if (!user) {
       return next(new AppError('User not found', 404));
     }
 
-    // Get user's activity stats
-    const [sessions, messages, recentActivity] = await Promise.all([
+    const [sessions, totalSessions, messages, recentActivity] = await Promise.all([
       ChatSession.find({ userId }).sort({ createdAt: -1 }).limit(5),
+      ChatSession.countDocuments({ userId }),
       ChatMessage.countDocuments({ userId }),
       ChatMessage.find({ userId })
         .sort({ createdAt: -1 })
         .limit(10)
-        .select('modelId role content createdAt usage cost')
+        .select('model role content createdAt usage cost')
     ]);
 
     res.status(200).json({
@@ -402,7 +433,7 @@ const getUserDetails = async (req, res, next) => {
       data: {
         user,
         activity: {
-          totalSessions: sessions.length,
+          totalSessions,
           totalMessages: messages,
           recentSessions: sessions,
           recentMessages: recentActivity
@@ -509,7 +540,7 @@ const getSystemMetrics = async (req, res, next) => {
       },
       database: {
         // Basic connection status
-        isConnected: require('mongoose').connection.readyState === 1,
+        isConnected: mongoose.connection.readyState === 1,
         collections: {
           users: await User.estimatedDocumentCount(),
           sessions: await ChatSession.estimatedDocumentCount(),
@@ -531,11 +562,11 @@ const getSystemMetrics = async (req, res, next) => {
 };
 
 // @desc    Manage AI models (admin actions)
-// @route   PATCH /api/admin/models/:modelId
+// @route   PATCH /api/admin/models/:modelId(*)
 // @access  Private (Admin only)
 const updateModel = async (req, res, next) => {
   try {
-    const { modelId } = req.params;
+    const modelId = decodeURIComponent(req.params.modelId || '');
     const { isAvailable, status, pricing } = req.body;
 
     const model = await AIModel.findOne({ modelId });
@@ -619,27 +650,28 @@ const addTokensToUser = async (req, res, next) => {
     }
 
     // Add transaction record
-    user.tokens.transactions.push({
+    user.tokens.transactions = user.tokens.transactions || [];
+    user.tokens.transactions.unshift({
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 11)}`,
       type: `admin_credit_${tokenType}`,
       amount: amount,
+      modelType: tokenType,
       description: `${reason} (${tokenType} tokens)`,
-      balanceAfter: user.tokens.balance,
       timestamp: new Date(),
-      adminId: req.user._id,
       metadata: {
         tokenType: tokenType,
+        adminId: req.user._id,
+        balanceAfter: user.tokens.balance,
         freeTokensAfter: user.tokens.freeTokens,
         paidTokensAfter: user.tokens.paidTokens
       }
     });
+    user.tokens.transactions = user.tokens.transactions.slice(0, 200);
 
     // Update legacy credits field for backward compatibility
     user.credits = user.tokens.balance;
 
     await user.save();
-
-    // Log admin action
-    console.log(`Admin ${req.user.email} added ${amount} ${tokenType} tokens to user ${user.email}. Reason: ${reason}`);
 
     res.status(200).json({
       status: 'success',
@@ -651,6 +683,7 @@ const addTokensToUser = async (req, res, next) => {
           email: user.email,
           previousBalance: oldBalance,
           newBalance: user.tokens.balance,
+          credits: user.credits,
           tokensAdded: amount,
           tokenType: tokenType,
           tokens: {
@@ -671,7 +704,6 @@ const addTokensToUser = async (req, res, next) => {
 // @access  Private (Admin only)
 const getPlans = async (req, res, next) => {
   try {
-    const Plan = require('../models/Plan');
     const plans = await Plan.find({ isActive: true }).sort({ sortOrder: 1, priceINR: 1 });
 
     res.status(200).json({
@@ -700,32 +732,26 @@ const changeUserPlan = async (req, res, next) => {
       return next(new AppError('User not found', 404));
     }
 
-    // Validate plan if provided
     let plan = null;
     if (planId) {
-      const Plan = require('../models/Plan');
       plan = await Plan.findById(planId);
       if (!plan) {
         return next(new AppError('Plan not found', 404));
       }
     }
 
-    // Update user's plan
-    const oldPlan = user.currentPlan;
     user.currentPlan = planId || null;
 
-    // Add to plan history if upgrading to a premium plan
-    if (planId) {
+    if (planId && plan) {
       user.planHistory.push({
         planId: planId,
         purchasedAt: new Date(),
         tokensReceived: plan.tokens,
-        amountPaid: 0, // Admin change, no payment
-        paymentId: 'admin_change',
+        amountPaid: 0,
+        paymentId: `admin_change_${Date.now()}`,
         status: 'completed'
       });
 
-      // Optionally add plan tokens as paid tokens
       if (plan.tokens > 0) {
         if (!user.tokens) {
           user.tokens = {
@@ -736,31 +762,41 @@ const changeUserPlan = async (req, res, next) => {
             transactions: []
           };
         }
-        
-        user.tokens.paidTokens += plan.tokens;
-        user.tokens.balance = user.tokens.freeTokens + user.tokens.paidTokens;
-        
-        user.tokens.transactions.push({
+
+        const isPaidTier = plan.modelType !== 'free';
+        if (isPaidTier) {
+          user.tokens.paidTokens = (user.tokens.paidTokens || 0) + plan.tokens;
+        } else {
+          user.tokens.freeTokens = (user.tokens.freeTokens || 0) + plan.tokens;
+        }
+
+        user.tokens.balance = (user.tokens.freeTokens || 0) + (user.tokens.paidTokens || 0);
+        user.credits = user.tokens.balance;
+
+        user.tokens.transactions = user.tokens.transactions || [];
+        user.tokens.transactions.unshift({
+          id: `${Date.now()}_${Math.random().toString(36).slice(2, 11)}`,
           type: 'admin_plan_change',
           amount: plan.tokens,
-          description: `Plan upgraded to ${plan.displayName} by admin`,
-          balanceAfter: user.tokens.balance,
+          modelType: isPaidTier ? 'paid' : 'free',
+          description: `Plan changed to ${plan.displayName} by admin`,
           timestamp: new Date(),
-          adminId: req.user._id,
           metadata: {
+            adminId: req.user._id,
             planId: planId,
-            planName: plan.displayName
+            planName: plan.displayName,
+            balanceAfter: user.tokens.balance
           }
         });
+        user.tokens.transactions = user.tokens.transactions.slice(0, 200);
       }
+    } else {
+      user.credits = user.tokens?.balance ?? user.credits;
     }
 
     await user.save();
 
-    const planName = planId ? (plan ? plan.displayName : 'Premium') : 'Free';
-    
-    // Log admin action
-    console.log(`Admin ${req.user.email} changed user ${user.email} plan from ${oldPlan || 'Free'} to ${planName}`);
+    const planName = plan ? plan.displayName : 'Free';
 
     res.status(200).json({
       status: 'success',
@@ -771,7 +807,13 @@ const changeUserPlan = async (req, res, next) => {
           name: user.name,
           email: user.email,
           currentPlan: user.currentPlan,
-          planName: planName
+          planName: planName,
+          credits: user.credits,
+          tokens: {
+            balance: user.tokens?.balance ?? 0,
+            freeTokens: user.tokens?.freeTokens ?? 0,
+            paidTokens: user.tokens?.paidTokens ?? 0
+          }
         }
       }
     });
@@ -789,7 +831,12 @@ router.post('/users/:userId/tokens', addTokensToUser);
 router.post('/users/:userId/plan', changeUserPlan);
 router.delete('/users/:userId', deleteUser);
 router.get('/system', getSystemMetrics);
-router.patch('/models/:modelId', updateModel);
+router.patch('/models/:modelId(*)', updateModel);
 router.get('/plans', getPlans);
+
+router.helpers = {
+  escapeRegExp,
+  ALLOWED_USER_SORT_FIELDS
+};
 
 module.exports = router;

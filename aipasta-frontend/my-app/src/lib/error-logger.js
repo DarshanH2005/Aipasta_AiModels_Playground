@@ -1,30 +1,76 @@
-// Error logging and monitoring utilities
+// Error logging and monitoring utilities (local ring-buffer + console logging; no dead /api/errors calls)
 class ErrorLogger {
   constructor() {
     this.isProduction = process.env.NODE_ENV === 'production';
-    this.apiBase = process.env.NEXT_PUBLIC_API_URL || '';
+    this.maxBufferSize = 100;
+    this.errorBuffer = [];
   }
 
-  // Log errors to console in development, send to monitoring service in production
+  _normalizeError(error) {
+    if (!error) {
+      return { message: 'Unknown error', stack: null, name: 'Error' };
+    }
+    if (error instanceof Error) {
+      return {
+        message: error.message || 'Unknown error',
+        stack: error.stack || null,
+        name: error.name || 'Error',
+      };
+    }
+    if (typeof error === 'object') {
+      return {
+        message: error.message || error.error || JSON.stringify(error),
+        stack: error.stack || null,
+        name: error.name || error.code || 'Error',
+      };
+    }
+    return { message: String(error), stack: null, name: 'Error' };
+  }
+
+  _pushToBuffer(errorData) {
+    this.errorBuffer.push(errorData);
+    if (this.errorBuffer.length > this.maxBufferSize) {
+      this.errorBuffer.shift();
+    }
+  }
+
+  getRecentErrors() {
+    return [...this.errorBuffer];
+  }
+
+  clearErrors() {
+    this.errorBuffer = [];
+  }
+
+  // Log errors safely to console and bounded local ring buffer
   async logError(error, context = {}) {
+    const normalized = this._normalizeError(error);
     const errorData = {
-      message: error.message,
-      stack: error.stack,
+      name: normalized.name,
+      message: normalized.message,
+      stack: this.isProduction ? undefined : normalized.stack,
       timestamp: new Date().toISOString(),
-      userAgent: typeof window !== 'undefined' ? window.navigator.userAgent : 'unknown',
-      url: typeof window !== 'undefined' ? window.location.href : 'unknown',
-      context
+      userAgent: typeof window !== 'undefined' && window.navigator ? window.navigator.userAgent : 'unknown',
+      url: typeof window !== 'undefined' && window.location ? window.location.href : 'unknown',
+      context,
     };
 
-    // Always log to console
-    console.error('Error logged:', errorData);
+    this._pushToBuffer(errorData);
 
-    // In production, send to error monitoring service
-    if (this.isProduction) {
+    if (!this.isProduction) {
+      console.error('Error logged:', errorData);
+    } else {
+      console.error(`[ErrorLogger] ${errorData.name}: ${errorData.message}`, context?.type || '');
+    }
+
+    // Optional external error tracker hook (no backend /api/errors network call)
+    if (this.isProduction && typeof window !== 'undefined' && window.Sentry?.captureException) {
       try {
-        await this.sendToMonitoringService(errorData);
-      } catch (sendError) {
-        console.error('Failed to send error to monitoring service:', sendError);
+        window.Sentry.captureException(error instanceof Error ? error : new Error(normalized.message), {
+          extra: context,
+        });
+      } catch {
+        // Ignore telemetry hook errors
       }
     }
   }
@@ -38,11 +84,12 @@ class ErrorLogger {
 
   // Log API errors with more context
   async logAPIError(endpoint, error, requestData = {}) {
+    const normalized = this._normalizeError(error);
     const context = {
       type: 'API_ERROR',
       endpoint,
       requestData,
-      errorType: error.name || 'Unknown'
+      errorType: normalized.name || 'Unknown',
     };
 
     await this.logError(error, context);
@@ -50,64 +97,41 @@ class ErrorLogger {
 
   // Log authentication errors
   async logAuthError(action, error, userData = {}) {
+    const safeUserData =
+      userData && typeof userData === 'object'
+        ? {
+            ...userData,
+            password: undefined,
+            token: undefined,
+          }
+        : {};
+
     const context = {
       type: 'AUTH_ERROR',
-      action, // login, register, logout, etc.
-      userData: {
-        ...userData,
-        // Never log sensitive data
-        password: undefined,
-        token: undefined
-      }
+      action,
+      userData: safeUserData,
     };
 
     await this.logError(error, context);
   }
 
-  // Send error data to monitoring service (implement based on your service)
-  async sendToMonitoringService(errorData) {
-    // Example implementations:
-    
-    // 1. Send to your own backend endpoint
-    try {
-      await fetch(`${this.apiBase}/api/errors`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(errorData)
-      });
-    } catch {
-      // Silently fail if error logging fails
-    }
-
-    // 2. Send to external service like Sentry, LogRocket, etc.
-    // if (window.Sentry) {
-    //   window.Sentry.captureException(error, { contexts: { errorData } });
-    // }
-
-    // 3. Send to analytics service
-    // if (window.gtag) {
-    //   window.gtag('event', 'exception', {
-    //     description: errorData.message,
-    //     fatal: false
-    //   });
-    // }
-  }
-
   // Performance monitoring
   startPerformanceTimer(label) {
-    if (!this.isProduction && typeof window !== 'undefined' && window.performance) {
-      window.performance.mark(`${label}-start`);
+    if (!this.isProduction && typeof window !== 'undefined' && window.performance?.mark) {
+      try {
+        window.performance.mark(`${label}-start`);
+      } catch {
+        // Ignore invalid mark names
+      }
     }
   }
 
   endPerformanceTimer(label) {
-    if (!this.isProduction && typeof window !== 'undefined' && window.performance) {
+    if (!this.isProduction && typeof window !== 'undefined' && window.performance?.measure) {
       try {
         window.performance.mark(`${label}-end`);
         window.performance.measure(label, `${label}-start`, `${label}-end`);
-        
+
         const measures = window.performance.getEntriesByName(label);
         if (measures.length > 0) {
           console.log(`Performance: ${label} took ${measures[0].duration.toFixed(2)}ms`);
@@ -129,20 +153,25 @@ export const logAPIError = (endpoint, error, requestData) => errorLogger.logAPIE
 export const logAuthError = (action, error, userData) => errorLogger.logAuthError(action, error, userData);
 export const startTimer = (label) => errorLogger.startPerformanceTimer(label);
 export const endTimer = (label) => errorLogger.endPerformanceTimer(label);
+export const getRecentErrors = () => errorLogger.getRecentErrors();
+export const clearErrors = () => errorLogger.clearErrors();
 
-// Global error handler for unhandled promise rejections
-if (typeof window !== 'undefined') {
+// Global error handler for unhandled promise rejections and uncaught errors (attached once)
+if (typeof window !== 'undefined' && !window.__aiPastaErrorLoggerAttached) {
+  window.__aiPastaErrorLoggerAttached = true;
+
   window.addEventListener('unhandledrejection', (event) => {
-    logError(new Error(event.reason), { type: 'UNHANDLED_PROMISE_REJECTION' });
+    logError(event.reason || 'Unhandled promise rejection', {
+      type: 'UNHANDLED_PROMISE_REJECTION',
+    });
   });
 
-  // Global error handler for uncaught errors
   window.addEventListener('error', (event) => {
-    logError(event.error || new Error(event.message), { 
+    logError(event.error || event.message || 'Uncaught error', {
       type: 'UNCAUGHT_ERROR',
       filename: event.filename,
       lineno: event.lineno,
-      colno: event.colno
+      colno: event.colno,
     });
   });
 }

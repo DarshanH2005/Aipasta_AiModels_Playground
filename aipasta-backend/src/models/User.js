@@ -42,7 +42,7 @@ const userSchema = new mongoose.Schema({
   },
   role: {
     type: String,
-    enum: ['user', 'admin'],
+    enum: ['user', 'premium', 'admin'],
     default: 'user'
   },
   isActive: {
@@ -69,6 +69,9 @@ const userSchema = new mongoose.Schema({
   apiKeys: [{
     key: String,
     name: String,
+    permissions: [{ type: String }],
+    isActive: { type: Boolean, default: true },
+    expiresAt: { type: Date, default: null },
     createdAt: { type: Date, default: Date.now },
     lastUsedAt: Date
   }],
@@ -157,7 +160,7 @@ const userSchema = new mongoose.Schema({
   subscription: {
     plan: {
       type: String,
-      enum: ['free', 'pro', 'enterprise'],
+      enum: ['free', 'pro', 'hybrid', 'paid', 'premium', 'enterprise'],
       default: 'free'
     },
     expiresAt: Date,
@@ -198,16 +201,15 @@ const userSchema = new mongoose.Schema({
     }
   },
   lastLoginAt: Date,
-  emailVerifiedAt: Date,
-  resetPasswordToken: String,
-  resetPasswordExpires: Date
+  emailVerifiedAt: Date
 }, {
   timestamps: true,
+  optimisticConcurrency: true,
   toJSON: {
     transform: function(doc, ret) {
       delete ret.password;
       delete ret.resetPasswordToken;
-      delete ret.resetPasswordExpires;
+      delete ret.resetPasswordExpire;
       return ret;
     }
   }
@@ -228,219 +230,326 @@ userSchema.virtual('totalTokens').get(function() {
   return this.tokens.balance;
 });
 
+const computeTokenDeduction = ({
+  freeTokens = 0,
+  paidTokens = 0,
+  amount = 0,
+  modelType = 'free',
+  description = null,
+  metadata = {}
+}) => {
+  const amt = Math.max(0, parseInt(amount, 10) || 0);
+  let remaining = amt;
+  let nextFree = Math.max(0, Number(freeTokens) || 0);
+  let nextPaid = Math.max(0, Number(paidTokens) || 0);
+  const newTransactions = [];
+
+  const makeTx = (txAmount, txModelType, txDesc) => ({
+    id: `${Date.now()}_${Math.random().toString(36).slice(2, 11)}`,
+    type: 'deduct',
+    amount: txAmount,
+    modelType: txModelType,
+    description: txDesc,
+    metadata,
+    timestamp: new Date()
+  });
+
+  if (modelType === 'paid' || modelType === 'premium' || modelType === 'enterprise') {
+    const fromPaid = Math.min(nextPaid, remaining);
+    if (fromPaid > 0) {
+      nextPaid -= fromPaid;
+      remaining -= fromPaid;
+      newTransactions.push(makeTx(fromPaid, 'paid', description || `Usage - ${modelType} model`));
+    }
+    if (remaining > 0) {
+      const fromFree = Math.min(nextFree, remaining);
+      if (fromFree > 0) {
+        nextFree -= fromFree;
+        remaining -= fromFree;
+        newTransactions.push(makeTx(fromFree, 'free', description || `Usage - ${modelType} model (free cover)`));
+      }
+    }
+  } else {
+    const fromFree = Math.min(nextFree, remaining);
+    if (fromFree > 0) {
+      nextFree -= fromFree;
+      remaining -= fromFree;
+      newTransactions.push(makeTx(fromFree, 'free', description || 'Usage - free model'));
+    }
+    if (remaining > 0) {
+      const fromPaid = Math.min(nextPaid, remaining);
+      if (fromPaid > 0) {
+        nextPaid -= fromPaid;
+        remaining -= fromPaid;
+        newTransactions.push(makeTx(fromPaid, 'paid', description || 'Usage - free model (paid cover)'));
+      }
+    }
+  }
+
+  const deducted = amt - remaining;
+  const balance = Math.max(0, nextFree + nextPaid);
+
+  return {
+    freeTokens: nextFree,
+    paidTokens: nextPaid,
+    balance,
+    deducted,
+    remaining,
+    newTransactions
+  };
+};
+
+userSchema.statics.computeTokenDeduction = computeTokenDeduction;
+
 // Token management methods
 userSchema.methods.deductTokens = async function(amount, modelType = 'free', options = {}) {
   const amt = parseInt(amount, 10) || 0;
-  if (amt <= 0) return this.tokens.balance;
+  if (amt <= 0) {
+    return { remaining: 0, deducted: 0, balance: this.tokens?.balance || 0 };
+  }
 
-  // Decide deduction order based on modelType
-  let remaining = amt;
-  const txs = this.tokens.transactions || [];
+  const maxSaveAttempts = 5;
+  const UserModel = typeof this.model === 'function' ? this.model('User') : this.constructor;
 
-  // Helper to push transaction entries
-  const pushTx = (type, a, mType, desc, meta = {}) => {
-    txs.unshift({
-      id: Date.now() + Math.random().toString(36).substr(2, 9),
-      type,
-      amount: a,
-      modelType: mType,
-      description: desc,
-      metadata: meta,
-      timestamp: new Date()
-    });
-  };
-
-  try {
-    if (modelType === 'free') {
-      // Deduct from freeTokens first, then paidTokens if needed
-      const fromFree = Math.min(this.tokens.freeTokens || 0, remaining);
-      if (fromFree > 0) {
-        this.tokens.freeTokens -= fromFree;
-        remaining -= fromFree;
-        pushTx('deduct', fromFree, 'free', options.description || 'Usage - free model', options.metadata);
+  for (let saveAttempt = 0; saveAttempt < maxSaveAttempts; saveAttempt++) {
+    if (saveAttempt > 0) {
+      const freshData = await UserModel.findById(this._id);
+      if (!freshData) {
+        throw new Error('User not found during token deduction retry');
       }
-
-      if (remaining > 0) {
-        const fromPaid = Math.min(this.tokens.paidTokens || 0, remaining);
-        if (fromPaid > 0) {
-          this.tokens.paidTokens -= fromPaid;
-          remaining -= fromPaid;
-          pushTx('deduct', fromPaid, 'paid', options.description || 'Usage - free model (paid cover)', options.metadata);
-        }
-      }
-    } else if (modelType === 'paid' || modelType === 'premium') {
-      // Deduct from paidTokens first, then fallback to freeTokens if needed
-      const fromPaid = Math.min(this.tokens.paidTokens || 0, remaining);
-      if (fromPaid > 0) {
-        this.tokens.paidTokens -= fromPaid;
-        remaining -= fromPaid;
-        pushTx('deduct', fromPaid, 'paid', options.description || 'Usage - paid model', options.metadata);
-      }
-
-      if (remaining > 0) {
-        const fromFree = Math.min(this.tokens.freeTokens || 0, remaining);
-        if (fromFree > 0) {
-          this.tokens.freeTokens -= fromFree;
-          remaining -= fromFree;
-          pushTx('deduct', fromFree, 'free', options.description || 'Usage - paid model (free cover)', options.metadata);
-        }
-      }
-    } else {
-      // Generic fallback: reduce balance proportionally from free then paid
-      const fromFree = Math.min(this.tokens.freeTokens || 0, remaining);
-      if (fromFree > 0) {
-        this.tokens.freeTokens -= fromFree;
-        remaining -= fromFree;
-        pushTx('deduct', fromFree, 'free', options.description || 'Usage - fallback', options.metadata);
-      }
-      if (remaining > 0) {
-        const fromPaid = Math.min(this.tokens.paidTokens || 0, remaining);
-        if (fromPaid > 0) {
-          this.tokens.paidTokens -= fromPaid;
-          remaining -= fromPaid;
-          pushTx('deduct', fromPaid, 'paid', options.description || 'Usage - fallback', options.metadata);
-        }
-      }
+      this.tokens = {
+        balance: freshData.tokens?.balance || 0,
+        freeTokens: freshData.tokens?.freeTokens || 0,
+        paidTokens: freshData.tokens?.paidTokens || 0,
+        totalUsed: freshData.tokens?.totalUsed || 0,
+        transactions: Array.isArray(freshData.tokens?.transactions) ? [...freshData.tokens.transactions] : []
+      };
+      this.credits = freshData.credits || 0;
+      this.usage = freshData.usage ? { ...freshData.usage.toObject ? freshData.usage.toObject() : freshData.usage } : { totalRequests: 0, totalTokens: 0, totalCost: 0 };
+      this.stats = freshData.stats ? { ...freshData.stats.toObject ? freshData.stats.toObject() : freshData.stats } : { messagesGenerated: 0, tokensUsed: 0, totalCost: { usd: 0, inr: 0 }, loginCount: 0 };
+      this.__v = freshData.__v;
     }
 
-    const deducted = amt - remaining;
-    this.tokens.totalUsed = (this.tokens.totalUsed || 0) + deducted;
-    this.tokens.balance = Math.max(0, (this.tokens.freeTokens || 0) + (this.tokens.paidTokens || 0));
+    if (!this.tokens) {
+      this.tokens = { balance: 0, freeTokens: 0, paidTokens: 0, totalUsed: 0, transactions: [] };
+    }
+    if (!this.usage) {
+      this.usage = { totalRequests: 0, totalTokens: 0, totalCost: 0 };
+    }
+    if (!this.stats) {
+      this.stats = { messagesGenerated: 0, tokensUsed: 0, totalCost: { usd: 0, inr: 0 }, loginCount: 0 };
+    }
 
-    // Update legacy credits for compatibility
+    const calc = computeTokenDeduction({
+      freeTokens: this.tokens.freeTokens || 0,
+      paidTokens: this.tokens.paidTokens || 0,
+      amount: amt,
+      modelType,
+      description: options.description,
+      metadata: options.metadata
+    });
+
+    const existingTxs = Array.isArray(this.tokens.transactions) ? this.tokens.transactions : [];
+    this.tokens.freeTokens = calc.freeTokens;
+    this.tokens.paidTokens = calc.paidTokens;
+    this.tokens.balance = calc.balance;
+    this.tokens.totalUsed = (this.tokens.totalUsed || 0) + calc.deducted;
+    this.tokens.transactions = [...calc.newTransactions, ...existingTxs].slice(0, 200);
+
+    // Keep legacy credits synced with tokens.balance
     this.credits = this.tokens.balance;
 
     // Update usage stats
     this.usage.totalRequests = (this.usage.totalRequests || 0) + 1;
-    this.stats.tokensUsed = (this.stats.tokensUsed || 0) + deducted;
+    this.stats.tokensUsed = (this.stats.tokensUsed || 0) + calc.deducted;
 
-    // Save transactions array (keep it capped)
-    this.tokens.transactions = txs.slice(0, 200);
+    if (typeof this.markModified === 'function') {
+      this.markModified('tokens');
+    }
 
-    // Retry save operation in case of version conflicts
-    let saveAttempts = 0;
-    const maxSaveAttempts = 3;
-    
-    while (saveAttempts < maxSaveAttempts) {
-      try {
-        await this.save();
-        break; // Success, exit retry loop
-      } catch (saveErr) {
-        saveAttempts++;
-        
-        // Check if it's a version conflict or duplicate key error
-        if (saveErr.name === 'VersionError' || saveErr.code === 11000 || saveErr.message.includes('version')) {
-          if (saveAttempts >= maxSaveAttempts) {
-            console.error(`❌ Failed to save user tokens after ${maxSaveAttempts} attempts due to version conflicts`);
-            throw new Error(`Database version conflict after ${maxSaveAttempts} attempts`);
-          }
-          
-          console.warn(`⚠️ Version conflict during token deduction (attempt ${saveAttempts}/${maxSaveAttempts}), retrying...`);
-          
-          // Reload the document and retry with fresh data
-          const freshData = await this.model('User').findById(this._id);
-          if (freshData) {
-            this.tokens = freshData.tokens;
-            this.credits = freshData.credits;
-            this.__v = freshData.__v;
-          }
-          
-          // Recalculate based on fresh data
-          this.tokens.balance = Math.max(0, (this.tokens.freeTokens || 0) + (this.tokens.paidTokens || 0));
-          this.credits = this.tokens.balance;
-          
-          // Wait before retry
-          await new Promise(resolve => setTimeout(resolve, 50 * saveAttempts));
-        } else {
-          // Different error, don't retry
-          throw saveErr;
+    try {
+      await this.save();
+      return {
+        remaining: calc.remaining,
+        deducted: calc.deducted,
+        balance: this.tokens.balance
+      };
+    } catch (saveErr) {
+      const isVersionConflict =
+        saveErr.name === 'VersionError' ||
+        saveErr.code === 11000 ||
+        (typeof saveErr.message === 'string' && saveErr.message.toLowerCase().includes('version'));
+
+      if (!isVersionConflict || saveAttempt >= maxSaveAttempts - 1) {
+        if (isVersionConflict) {
+          console.error(`❌ Failed to save user tokens after ${maxSaveAttempts} attempts due to version conflicts`);
+          throw new Error(`Database version conflict after ${maxSaveAttempts} attempts`);
         }
+        throw saveErr;
       }
-    }
 
-    if (remaining > 0) {
-      // Not enough tokens to cover full amount
-      return { remaining, deducted: deducted, balance: this.tokens.balance };
+      console.warn(`⚠️ Version conflict during token deduction (attempt ${saveAttempt + 1}/${maxSaveAttempts}), retrying with fresh balance...`);
+      await new Promise(resolve => setTimeout(resolve, 50 * (saveAttempt + 1)));
     }
-
-    return { remaining: 0, deducted, balance: this.tokens.balance };
-  } catch (err) {
-    // In case of unexpected errors, rethrow
-    throw err;
   }
 };
 
 userSchema.methods.addTokens = async function(amount, planId = null, paymentInfo = null, options = {}) {
   const amt = parseInt(amount, 10) || 0;
-  if (amt <= 0) return this.tokens.balance;
+  if (amt <= 0) return this.tokens?.balance || 0;
 
-  // Determine whether tokens are paid or free
-  const isPaid = !!paymentInfo || options.target === 'paid' || (options.modelType === 'paid');
-  if (isPaid) {
-    this.tokens.paidTokens = (this.tokens.paidTokens || 0) + amt;
-  } else {
-    this.tokens.freeTokens = (this.tokens.freeTokens || 0) + amt;
-  }
+  const isPaid = !!paymentInfo || options.target === 'paid' || ['paid', 'premium', 'enterprise', 'hybrid'].includes(options.modelType);
+  const maxSaveAttempts = 5;
+  const UserModel = typeof this.model === 'function' ? this.model('User') : this.constructor;
 
-  // Recompute balance
-  this.tokens.balance = (this.tokens.freeTokens || 0) + (this.tokens.paidTokens || 0);
+  for (let saveAttempt = 0; saveAttempt < maxSaveAttempts; saveAttempt++) {
+    if (saveAttempt > 0) {
+      const freshData = await UserModel.findById(this._id);
+      if (!freshData) {
+        throw new Error('User not found during addTokens retry');
+      }
+      this.tokens = {
+        balance: freshData.tokens?.balance || 0,
+        freeTokens: freshData.tokens?.freeTokens || 0,
+        paidTokens: freshData.tokens?.paidTokens || 0,
+        totalUsed: freshData.tokens?.totalUsed || 0,
+        transactions: Array.isArray(freshData.tokens?.transactions) ? [...freshData.tokens.transactions] : []
+      };
+      this.planHistory = Array.isArray(freshData.planHistory) ? [...freshData.planHistory] : [];
+      this.credits = freshData.credits || 0;
+      this.__v = freshData.__v;
+    }
 
-  // Add to plan history if payment info provided (check for duplicates)
-  if (paymentInfo) {
-    // Check if this paymentId already exists in planHistory
-    const existingPayment = this.planHistory.find(h => h.paymentId === paymentInfo.paymentId);
-    if (!existingPayment) {
-      this.planHistory.push({
-        planId,
-        tokensReceived: amt,
-        amountPaid: paymentInfo.amount,
-        paymentId: paymentInfo.paymentId,
-        status: paymentInfo.status || 'completed'
-      });
+    if (!this.tokens) {
+      this.tokens = { balance: 0, freeTokens: 0, paidTokens: 0, totalUsed: 0, transactions: [] };
+    }
+
+    if (isPaid) {
+      this.tokens.paidTokens = (this.tokens.paidTokens || 0) + amt;
     } else {
-      console.log('⚠️ Payment already exists in plan history:', paymentInfo.paymentId);
+      this.tokens.freeTokens = (this.tokens.freeTokens || 0) + amt;
+    }
+
+    // Recompute balance & sync legacy credits
+    this.tokens.balance = (this.tokens.freeTokens || 0) + (this.tokens.paidTokens || 0);
+    this.credits = this.tokens.balance;
+
+    // Add to plan history if payment info provided (check for duplicates)
+    if (paymentInfo) {
+      this.planHistory = this.planHistory || [];
+      const existingPayment = this.planHistory.find(h => h.paymentId === paymentInfo.paymentId);
+      if (!existingPayment) {
+        this.planHistory.push({
+          planId,
+          tokensReceived: amt,
+          amountPaid: paymentInfo.amount,
+          paymentId: paymentInfo.paymentId,
+          status: paymentInfo.status || 'completed'
+        });
+      }
+    }
+
+    // Log transaction
+    this.tokens.transactions = this.tokens.transactions || [];
+    this.tokens.transactions.unshift({
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 11)}`,
+      type: 'topup',
+      amount: amt,
+      modelType: isPaid ? 'paid' : 'free',
+      description: options.description || (isPaid ? 'Purchased tokens' : 'Free allocation'),
+      metadata: paymentInfo || {},
+      timestamp: new Date()
+    });
+    this.tokens.transactions = this.tokens.transactions.slice(0, 200);
+
+    if (typeof this.markModified === 'function') {
+      this.markModified('tokens');
+    }
+
+    try {
+      await this.save();
+      return this.tokens.balance;
+    } catch (saveErr) {
+      const isVersionConflict =
+        saveErr.name === 'VersionError' ||
+        (typeof saveErr.message === 'string' && saveErr.message.toLowerCase().includes('version'));
+
+      if (!isVersionConflict || saveAttempt >= maxSaveAttempts - 1) {
+        throw saveErr;
+      }
+      await new Promise(resolve => setTimeout(resolve, 50 * (saveAttempt + 1)));
     }
   }
 
-  // Log transaction
-  this.tokens.transactions = this.tokens.transactions || [];
-  this.tokens.transactions.unshift({
-    id: Date.now() + Math.random().toString(36).substr(2, 9),
-    type: 'topup',
-    amount: amt,
-    modelType: isPaid ? 'paid' : 'free',
-    description: options.description || (isPaid ? 'Purchased tokens' : 'Free allocation'),
-    metadata: paymentInfo || {},
-    timestamp: new Date()
-  });
-
-  // Cap transaction history
-  this.tokens.transactions = this.tokens.transactions.slice(0, 200);
-
-  // Update legacy credits
-  this.credits = this.tokens.balance;
-
-  await this.save();
   return this.tokens.balance;
 };
 
-userSchema.methods.canUseModel = function(modelType) {
-  // Free demo users can only use free models
-  if (this.tokens.paidTokens === 0 && modelType !== 'free') {
-    return false;
-  }
-  
-  // Users with paid tokens can use paid models
-  if (this.tokens.paidTokens > 0 && ['free', 'paid'].includes(modelType)) {
+userSchema.methods.canUseModel = function(modelType = 'free', resolvedPlan = null) {
+  if (this.role === 'admin') {
     return true;
   }
-  
-  // Premium access requires specific plan
-  if (modelType === 'premium') {
-    return this.currentPlan && this.currentPlan.modelType === 'premium';
+
+  const normalizedType = String(modelType || 'free').toLowerCase();
+  if (normalizedType === 'free') {
+    return true;
   }
-  
-  return modelType === 'free';
+
+  if (this.subscription?.expiresAt && new Date(this.subscription.expiresAt) <= new Date()) {
+    return false;
+  }
+
+  const plan = resolvedPlan || (
+    this.currentPlan && typeof this.currentPlan === 'object' && this.currentPlan.modelType
+      ? this.currentPlan
+      : null
+  );
+
+  if (plan) {
+    if (
+      Array.isArray(plan.limitations?.allowedModelTypes) &&
+      plan.limitations.allowedModelTypes.includes(normalizedType)
+    ) {
+      return true;
+    }
+
+    if (plan.modelType === 'enterprise') {
+      return true;
+    }
+    if (plan.modelType === 'premium' && ['free', 'paid', 'premium'].includes(normalizedType)) {
+      return true;
+    }
+    if ((plan.modelType === 'paid' || plan.modelType === 'hybrid') && ['free', 'paid'].includes(normalizedType)) {
+      return true;
+    }
+  }
+
+  if (this.role === 'premium' && ['free', 'paid', 'premium'].includes(normalizedType)) {
+    return true;
+  }
+
+  if ((this.tokens?.paidTokens || 0) > 0 && ['paid', 'hybrid'].includes(normalizedType)) {
+    return true;
+  }
+
+  return false;
+};
+
+userSchema.methods.canUseModelAsync = async function(modelType = 'free') {
+  if (this.role === 'admin' || String(modelType || 'free').toLowerCase() === 'free') {
+    return true;
+  }
+
+  let resolvedPlan = null;
+  if (this.currentPlan) {
+    if (typeof this.currentPlan === 'object' && this.currentPlan.modelType) {
+      resolvedPlan = this.currentPlan;
+    } else {
+      const PlanModel = mongoose.model('Plan');
+      resolvedPlan = await PlanModel.findById(this.currentPlan).lean();
+    }
+  }
+
+  return this.canUseModel(modelType, resolvedPlan);
 };
 
 userSchema.methods.getTokenCostForModel = function(modelType) {
@@ -505,14 +614,13 @@ userSchema.methods.hasCredits = function(amount = 1) {
   return this.tokens.balance >= amount;
 };
 
-// Instance method to deduct credits
+// Instance method to deduct credits (delegates to deductTokens to keep tokens.balance and credits synced)
 userSchema.methods.deductCredits = async function(amount = 1) {
-  if (this.credits < amount) {
+  if ((this.tokens?.balance ?? this.credits) < amount) {
     throw new Error('Insufficient credits');
   }
-  this.credits -= amount;
-  await this.save();
-  return this.credits;
+  const result = await this.deductTokens(amount, 'free', { description: 'Credit deduction' });
+  return result.balance;
 };
 
 module.exports = mongoose.model('User', userSchema);

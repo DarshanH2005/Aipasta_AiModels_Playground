@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const { AppError } = require('./errorHandler');
@@ -102,15 +103,37 @@ const checkApiKeyOrAuth = async (req, res, next) => {
   try {
     // Check for API key first
     const apiKey = req.headers['x-api-key'];
-    if (apiKey) {
-      const user = await User.findOne({ 
-        'apiKeys.key': apiKey, 
-        'apiKeys.isActive': true 
+    if (apiKey && typeof apiKey === 'string') {
+      const trimmedKey = apiKey.trim();
+      const candidateHashes = [
+        crypto.createHash('sha256').update(trimmedKey).digest('hex')
+      ];
+      if (trimmedKey.startsWith('aipasta_')) {
+        candidateHashes.push(
+          crypto.createHash('sha256').update(trimmedKey.slice('aipasta_'.length)).digest('hex')
+        );
+      }
+
+      const user = await User.findOne({
+        'apiKeys.key': { $in: candidateHashes }
       }).select('-password');
-      
+
       if (user && user.isActive) {
-        req.user = user;
-        return next();
+        const now = new Date();
+        const matchedKey = user.apiKeys.find(
+          (k) =>
+            candidateHashes.includes(k.key) &&
+            k.isActive !== false &&
+            (!k.expiresAt || new Date(k.expiresAt) > now)
+        );
+
+        if (matchedKey) {
+          matchedKey.lastUsedAt = now;
+          user.save({ validateBeforeSave: false }).catch(() => {});
+          req.user = user;
+          req.apiKey = matchedKey;
+          return next();
+        }
       }
     }
 
@@ -124,6 +147,20 @@ const checkApiKeyOrAuth = async (req, res, next) => {
 const rateLimitByUser = (maxRequests = 100, windowMs = 15 * 60 * 1000) => {
   const userRequests = new Map();
 
+  const sweepExpired = (now = Date.now()) => {
+    for (const [key, entry] of userRequests.entries()) {
+      if (!entry || now > entry.resetTime) {
+        userRequests.delete(key);
+      }
+    }
+  };
+
+  const cleanupIntervalMs = Math.min(Math.max(windowMs, 1000), 5 * 60 * 1000);
+  const cleanupTimer = setInterval(() => sweepExpired(), cleanupIntervalMs);
+  if (typeof cleanupTimer.unref === 'function') {
+    cleanupTimer.unref();
+  }
+
   return (req, res, next) => {
     if (!req.user) {
       return next(); // Skip rate limiting for unauthenticated users
@@ -131,24 +168,25 @@ const rateLimitByUser = (maxRequests = 100, windowMs = 15 * 60 * 1000) => {
 
     const userId = req.user._id.toString();
     const now = Date.now();
-    
-    if (!userRequests.has(userId)) {
+
+    if (userRequests.size > 500) {
+      sweepExpired(now);
+    }
+
+    const userLimit = userRequests.get(userId);
+    if (!userLimit || now > userLimit.resetTime) {
       userRequests.set(userId, { count: 1, resetTime: now + windowMs });
       return next();
     }
 
-    const userLimit = userRequests.get(userId);
-    
-    if (now > userLimit.resetTime) {
-      userLimit.count = 1;
-      userLimit.resetTime = now + windowMs;
-      return next();
-    }
-
     if (userLimit.count >= maxRequests) {
+      const retrySeconds = Math.max(1, Math.ceil((userLimit.resetTime - now) / 1000));
       return res.status(429).json({
+        status: 'fail',
+        code: 'RATE_LIMIT',
         error: 'Rate limit exceeded',
-        message: `Too many requests. Try again in ${Math.ceil((userLimit.resetTime - now) / 1000)} seconds.`
+        message: `Too many requests. Try again in ${retrySeconds} seconds.`,
+        retryAfter: retrySeconds
       });
     }
 

@@ -10,7 +10,11 @@ const webhookEventSchema = new mongoose.Schema({
   payload: { type: Object },
   processed: { type: Boolean, default: false },
   processedAt: Date,
-  attempts: { type: Number, default: 0 }
+  attempts: { type: Number, default: 0 },
+  retryCount: { type: Number, default: 0 },
+  lastRetryAt: Date,
+  errorMessage: String,
+  result: { type: mongoose.Schema.Types.Mixed }
 }, {
   timestamps: true,
   collection: 'webhook_events'
@@ -18,5 +22,6 @@ const webhookEventSchema = new mongoose.Schema({
 
 // Create a compound unique index on provider and eventId, but only when eventId exists
 webhookEventSchema.index({ provider: 1, eventId: 1 }, { unique: true, sparse: true });
+webhookEventSchema.index({ createdAt: -1 });
 
 module.exports = mongoose.model('WebhookEvent', webhookEventSchema);

@@ -5,10 +5,13 @@ const Plan = require('../src/models/Plan');
 // Database connection
 const connectDB = async () => {
   try {
-    await mongoose.connect(process.env.MONGODB_URI || 'mongodb+srv://ashishprjapati:1ZZ6wPNNV1zMgQDq@cluster0.qhp5q.mongodb.net/aipasta?retryWrites=true&w=majority');
+    if (!process.env.MONGODB_URI) {
+      throw new Error('MONGODB_URI environment variable is required to seed plans');
+    }
+    await mongoose.connect(process.env.MONGODB_URI);
     console.log('MongoDB connected for plan seeding');
   } catch (error) {
-    console.error('Database connection error:', error);
+    console.error('Database connection error:', error.message || error);
     process.exit(1);
   }
 };

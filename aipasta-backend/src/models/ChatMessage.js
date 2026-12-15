@@ -80,6 +80,15 @@ const chatMessageSchema = new mongoose.Schema({
     type: Number, // in milliseconds
     default: 0
   },
+  tokensDeducted: {
+    type: Number,
+    default: 0
+  },
+  modelType: {
+    type: String,
+    enum: ['free', 'paid', 'premium', 'enterprise', 'hybrid'],
+    default: 'free'
+  },
   status: {
     type: String,
     enum: ['pending', 'completed', 'failed', 'cancelled'],

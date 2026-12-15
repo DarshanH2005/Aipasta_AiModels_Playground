@@ -78,20 +78,40 @@ const validateChatMessage = [
     .withMessage('Model ID is required'),
   
   body('sessionId')
-    .optional()
+    .optional({ nullable: true })
     .custom((value) => {
-      // Allow MongoDB ObjectId format OR local session format
-      if (!value) return true; // Optional field
-      
-      // Check if it's a valid MongoDB ObjectId
-      if (value.match(/^[0-9a-fA-F]{24}$/)) return true;
-      
-      // Check if it's a local session format (local_session_* or chat_*)
-      if (value.match(/^(local_session_|chat_)[0-9a-zA-Z_]+$/)) return true;
-      
+      if (value === null || value === undefined || value === '') return true;
+      if (typeof value !== 'string') {
+        throw new Error('Invalid session ID format');
+      }
+
+      // Allow MongoDB ObjectId format OR local/chat session format
+      if (/^[0-9a-fA-F]{24}$/.test(value)) return true;
+      if (/^(local_session_|chat_)[0-9a-zA-Z_-]+$/.test(value)) return true;
+
       throw new Error('Invalid session ID format');
     })
     .withMessage('Invalid session ID format'),
+
+  body('attachments')
+    .optional()
+    .isArray({ max: 10 })
+    .withMessage('Attachments must be an array with at most 10 items'),
+
+  body('attachments.*')
+    .optional()
+    .isObject()
+    .withMessage('Each attachment must be an object'),
+
+  body('attachments.*.type')
+    .optional()
+    .isIn(['image', 'audio', 'document', 'video'])
+    .withMessage('Attachment type must be image, audio, document, or video'),
+
+  body('attachments.*.url')
+    .optional()
+    .isString()
+    .withMessage('Attachment URL must be a string'),
   
   body('options')
     .optional()
@@ -105,8 +125,8 @@ const validateChatMessage = [
   
   body('options.max_tokens')
     .optional()
-    .isInt({ min: 1, max: 4000 })
-    .withMessage('Max tokens must be between 1 and 4000'),
+    .isInt({ min: 1, max: 16384 })
+    .withMessage('Max tokens must be between 1 and 16384'),
   
   body('options.top_p')
     .optional()

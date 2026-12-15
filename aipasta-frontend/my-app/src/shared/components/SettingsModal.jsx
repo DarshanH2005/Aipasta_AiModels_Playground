@@ -1,306 +1,323 @@
-import React, { useState } from 'react';
-import { IconX, IconUser, IconWallet, IconRefresh } from '@tabler/icons-react';
+import React, { useState, useEffect } from 'react';
+import {
+  IconX,
+  IconUser,
+  IconWallet,
+  IconRefresh,
+  IconSparkles,
+  IconPalette,
+  IconChartBar,
+} from '@tabler/icons-react';
 import WalletDisplay from './WalletDisplay';
+import ThemeToggle from '../../components/ui/working-theme-toggle';
 import { useAuth } from '../../contexts/AuthContext';
 
-const SettingsModal = ({ isOpen, onClose, onUpgradeClick }) => {
-  if (!isOpen) return null;
+const BTN_INTERACTION =
+  'transition-[transform,background-color,color,opacity] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-neutral-900';
 
-  // Pull authoritative user snapshot from AuthContext so wallet UI shows server values
-  const { user, refreshUser, credits } = useAuth();
+const SettingsModal = ({ isOpen, onClose, onUpgradeClick }) => {
+  // All hooks must run unconditionally on every render before any early return
+  const { user, refreshUser } = useAuth();
   const [isRefreshing, setIsRefreshing] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        onClose?.();
+      }
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
+
+  if (!isOpen) return null;
 
   const handleRefreshUser = async () => {
     setIsRefreshing(true);
     try {
-      await refreshUser();
-      console.log('✅ User data refreshed successfully');
-      
-      // Force update credits from tokens.balance if credits is still 0
-      if (user?.tokens?.balance && !credits) {
-        console.log('🔧 Manually syncing credits from tokens.balance:', user.tokens.balance);
-        // This is a temporary fix - the real issue should be resolved in AuthContext
-      }
+      await refreshUser?.();
     } catch (error) {
-      console.error('❌ Failed to refresh user data:', error);
+      console.error('Failed to refresh user data:', error);
     } finally {
       setIsRefreshing(false);
     }
   };
 
-  const walletStateFromUser = (() => {
-    try {
-      if (!user) return undefined;
-      const tokensBalance = (user.tokens && (typeof user.tokens === 'number' ? user.tokens : user.tokens.balance)) ?? user.credits ?? 0;
-      return {
+  const tokensBalance =
+    (user?.tokens &&
+      (typeof user.tokens === 'number' ? user.tokens : user.tokens.balance)) ??
+    user?.credits ??
+    0;
+
+  const walletStateFromUser = user
+    ? {
         tokens: tokensBalance,
         freeTokens: user.tokens?.freeTokens ?? 0,
         paidTokens: user.tokens?.paidTokens ?? 0,
-        totalTokensSpent: user.tokens?.totalUsed ?? user.tokens?.totalSpent ?? user.totalTokensSpent ?? user.stats?.tokensUsed ?? 0,
+        totalTokensSpent:
+          user.tokens?.totalUsed ??
+          user.tokens?.totalSpent ??
+          user.totalTokensSpent ??
+          user.stats?.tokensUsed ??
+          0,
         totalUsed: user.tokens?.totalUsed ?? user.stats?.tokensUsed ?? 0,
-        totalRequests: user.usage?.totalRequests ?? user.stats?.messagesGenerated ?? user.totalRequests ?? 0,
+        totalRequests:
+          user.usage?.totalRequests ??
+          user.stats?.messagesGenerated ??
+          user.totalRequests ??
+          0,
         totalCost: user.usage?.totalCost ?? user.stats?.totalCost?.usd ?? 0,
         premiumRequests: user.stats?.premiumRequests ?? 0,
         currentPlan: user.currentPlan,
-        transactions: user.tokens?.transactions ?? user.transactions ?? []
-      };
-    } catch (e) {
-      return undefined;
-    }
-  })();
+        transactions: user.tokens?.transactions ?? user.transactions ?? [],
+      }
+    : undefined;
+
+  const hasPaidPlan = Boolean(user?.currentPlan && user.currentPlan !== null);
+  const completedPurchases = Array.isArray(user?.planHistory)
+    ? user.planHistory.filter((p) => p.status === 'completed').length
+    : 0;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="settings-modal-title"
+    >
       {/* Backdrop */}
       <div
-        className="absolute inset-0 bg-black/40 backdrop-blur-sm"
+        className="absolute inset-0 bg-black/50 backdrop-blur-sm"
         onClick={onClose}
-        aria-hidden
+        aria-hidden="true"
       />
 
-      {/* Modal panel (glassmorphic) */}
-      <div className="relative z-10 w-full max-w-6xl h-[90vh]">
-        <div className="rounded-xl border border-white/20 bg-white/30 dark:bg-gray-800/60 backdrop-filter backdrop-blur-md shadow-2xl h-full flex flex-col">
-          {/* Fixed Header */}
-          <div className="flex items-start justify-between p-4 sm:p-6 border-b border-white/10 flex-shrink-0">
-            <div className="flex items-center space-x-3">
-              <IconUser className="w-5 h-5 text-purple-600" />
-              <h2 className="text-lg font-semibold text-neutral-900 dark:text-neutral-100">Settings</h2>
+      {/* Modal panel */}
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="relative z-10 w-full max-w-5xl max-h-[90vh] rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-2xl flex flex-col overflow-hidden"
+      >
+        {/* Header */}
+        <div className="flex items-center justify-between px-5 py-4 border-b border-neutral-200 dark:border-neutral-800 flex-shrink-0">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-purple-100 dark:bg-purple-900/40 text-purple-600 dark:text-purple-400 flex items-center justify-center">
+              <IconUser className="w-4 h-4" />
             </div>
-            <button onClick={onClose} className="p-1.5 rounded hover:bg-white/20 dark:hover:bg-gray-700/40">
-              <IconX className="w-5 h-5 text-neutral-700 dark:text-neutral-200" />
+            <div>
+              <h2
+                id="settings-modal-title"
+                className="text-lg font-semibold text-neutral-900 dark:text-neutral-100"
+              >
+                Settings &amp; Wallet
+              </h2>
+              <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                Account details, token balance, and workspace preferences
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleRefreshUser}
+              disabled={isRefreshing}
+              aria-label="Sync account balance"
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-neutral-100 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200 dark:hover:bg-neutral-700 disabled:opacity-50 ${BTN_INTERACTION}`}
+            >
+              <IconRefresh className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+              <span>{isRefreshing ? 'Syncing...' : 'Sync'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close settings"
+              className={`p-2 rounded-lg text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-neutral-800 ${BTN_INTERACTION}`}
+            >
+              <IconX className="w-5 h-5" />
             </button>
           </div>
-          
-          {/* Scrollable Content */}
-          <div className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-6">
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <div className="space-y-3">
-                <div className="p-3 rounded-lg bg-white/40 dark:bg-gray-700/40 border border-white/10">
-                <h3 className="text-sm font-medium text-neutral-800 dark:text-neutral-100 flex items-center gap-2"><IconWallet className="w-4 h-4 text-purple-600" /> Wallet & Plan</h3>
-                <p className="text-xs text-neutral-600 dark:text-neutral-400 mb-2">Manage balance, top-ups and plan upgrades.</p>
-                
-                {/* Plan Status */}
-                <div className="mb-3 p-2.5 rounded-lg bg-gradient-to-r from-purple-50 to-blue-50 dark:from-purple-900/20 dark:to-blue-900/20 border border-purple-200/50 dark:border-purple-700/50">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <p className="text-sm font-medium text-purple-700 dark:text-purple-300">
-                        {user?.currentPlan && user?.currentPlan !== null ? 'Premium Plan' : 'Free Starter Plan'}
-                      </p>
-                      <p className="text-xs text-purple-600 dark:text-purple-400">
-                        {user?.currentPlan && user?.currentPlan !== null ? 'Access to premium models' : 'Basic access to free models'}
-                      </p>
-                    </div>
-                    {(!user?.currentPlan || user?.currentPlan === null) && (
-                      <button
-                        onClick={onUpgradeClick}
-                        className="px-3 py-1 text-xs bg-purple-600 hover:bg-purple-700 text-white rounded-full transition-colors"
-                      >
-                        Upgrade
-                      </button>
-                    )}
-                  </div>
+        </div>
+
+        {/* Scrollable Content */}
+        <div className="flex-1 min-h-0 overflow-y-auto scrollbar-custom p-4 sm:p-6">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            {/* Left Column: Wallet & Plan */}
+            <div className="space-y-4">
+              <div className="p-4 rounded-xl bg-neutral-50 dark:bg-neutral-800/50 border border-neutral-200 dark:border-neutral-800 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100 flex items-center gap-2">
+                    <IconWallet className="w-4 h-4 text-purple-600 dark:text-purple-400" />
+                    Plan &amp; Token Wallet
+                  </h3>
+                  <span
+                    className={`px-2.5 py-0.5 rounded-full text-xs font-medium ${
+                      hasPaidPlan
+                        ? 'bg-purple-100 dark:bg-purple-900/40 text-purple-700 dark:text-purple-300'
+                        : 'bg-neutral-200/80 dark:bg-neutral-700 text-neutral-700 dark:text-neutral-300'
+                    }`}
+                  >
+                    {hasPaidPlan ? 'Active Paid Plan' : 'Free Starter'}
+                  </span>
                 </div>
 
                 {/* Token Breakdown */}
-                <div className="mb-3 grid grid-cols-3 gap-1.5 text-center">
-                  <div className="p-1.5 rounded bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-700">
-                    <div className="text-sm font-bold text-green-600 dark:text-green-400">
-                      {user?.tokens?.freeTokens || 0}
+                <div className="grid grid-cols-3 gap-2 text-center">
+                  <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-900/20 border border-emerald-200/70 dark:border-emerald-800/50">
+                    <div className="text-base font-bold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                      {(user?.tokens?.freeTokens ?? 0).toLocaleString()}
                     </div>
-                    <div className="text-xs text-green-600 dark:text-green-400">Free</div>
+                    <div className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                      Free Tokens
+                    </div>
                   </div>
-                  <div className="p-1.5 rounded bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-700">
-                    <div className="text-sm font-bold text-blue-600 dark:text-blue-400">
-                      {user?.tokens?.paidTokens || 0}
+                  <div className="p-2.5 rounded-lg bg-blue-50 dark:bg-blue-900/20 border border-blue-200/70 dark:border-blue-800/50">
+                    <div className="text-base font-bold text-blue-700 dark:text-blue-300 tabular-nums">
+                      {(user?.tokens?.paidTokens ?? 0).toLocaleString()}
                     </div>
-                    <div className="text-xs text-blue-600 dark:text-blue-400">Paid</div>
+                    <div className="text-[11px] font-medium text-blue-600 dark:text-blue-400">
+                      Paid Tokens
+                    </div>
                   </div>
-                  <div className="p-1.5 rounded bg-purple-50 dark:bg-purple-900/20 border border-purple-200 dark:border-purple-700">
-                    <div className="text-sm font-bold text-purple-600 dark:text-purple-400">
-                      {user?.tokens?.balance || 0}
+                  <div className="p-2.5 rounded-lg bg-purple-50 dark:bg-purple-900/20 border border-purple-200/70 dark:border-purple-800/50">
+                    <div className="text-base font-bold text-purple-700 dark:text-purple-300 tabular-nums">
+                      {Number(tokensBalance).toLocaleString()}
                     </div>
-                    <div className="text-xs text-purple-600 dark:text-purple-400">Total</div>
+                    <div className="text-[11px] font-medium text-purple-600 dark:text-purple-400">
+                      Total Balance
+                    </div>
                   </div>
                 </div>
-                
-                <div className="mt-3">
-                  {/* Provide server-side wallet snapshot (if available) so the UI reflects authoritative balance */}
-                  <WalletDisplay
-                    walletState={walletStateFromUser}
-                    onWalletUpdate={() => {}}
-                    onUpgradeClick={onUpgradeClick}
-                  />
-                </div>
-              </div>
 
-              <div className="p-3 rounded-lg bg-white/40 dark:bg-gray-700/40 border border-white/10">
-                <h3 className="text-sm font-medium text-neutral-800 dark:text-neutral-100">Account Information</h3>
-                
-                {/* User Profile Section */}
-                <div className="mt-2 space-y-2">
-                  <div className="flex justify-between text-sm">
-                    <span className="text-neutral-600 dark:text-neutral-400">Name:</span>
-                    <span className="font-medium text-neutral-900 dark:text-neutral-100">
-                      {user?.name || 'N/A'}
-                    </span>
-                  </div>
-                  <div className="flex justify-between text-sm">
-                    <span className="text-neutral-600 dark:text-neutral-400">Email:</span>
-                    <span className="font-medium text-neutral-900 dark:text-neutral-100">
-                      {user?.email || 'N/A'}
-                    </span>
-                  </div>
-                  <div className="flex justify-between text-sm">
-                    <span className="text-neutral-600 dark:text-neutral-400">Role:</span>
-                    <span className={`inline-flex px-2 py-1 rounded-full text-xs font-medium ${
-                      user?.role === 'admin' 
-                        ? 'bg-red-100 text-red-700 dark:bg-red-900/20 dark:text-red-400'
-                        : 'bg-green-100 text-green-700 dark:bg-green-900/20 dark:text-green-400'
-                    }`}>
-                      {user?.role || 'user'}
-                    </span>
-                  </div>
-                  <div className="flex justify-between text-sm">
-                    <span className="text-neutral-600 dark:text-neutral-400">Member since:</span>
-                    <span className="font-medium text-neutral-900 dark:text-neutral-100">
-                      {user?.createdAt ? new Date(user.createdAt).toLocaleDateString() : 'N/A'}
-                    </span>
-                  </div>
-                  <div className="flex justify-between text-sm">
-                    <span className="text-neutral-600 dark:text-neutral-400">Last login:</span>
-                    <span className="font-medium text-neutral-900 dark:text-neutral-100">
-                      {user?.lastLoginAt ? new Date(user.lastLoginAt).toLocaleDateString() : 'N/A'}
-                    </span>
-                  </div>
-                  <div className="flex justify-between text-sm">
-                    <span className="text-neutral-600 dark:text-neutral-400">Account status:</span>
-                    <span className={`inline-flex px-2 py-1 rounded-full text-xs font-medium ${
-                      user?.isActive 
-                        ? 'bg-green-100 text-green-700 dark:bg-green-900/20 dark:text-green-400'
-                        : 'bg-red-100 text-red-700 dark:bg-red-900/20 dark:text-red-400'
-                    }`}>
-                      {user?.isActive ? 'Active' : 'Inactive'}
-                    </span>
-                  </div>
-                </div>
-                
-                {/* Debug Section */}
-                <div className="mt-2 p-2 bg-blue-50/50 dark:bg-blue-900/20 rounded border border-blue-200/50 dark:border-blue-700/50">
-                  <div className="flex items-center justify-between mb-1">
-                    <span className="text-xs font-medium text-blue-700 dark:text-blue-300">Debug Info</span>
-                    <button
-                      onClick={handleRefreshUser}
-                      disabled={isRefreshing}
-                      className="flex items-center gap-1 px-1.5 py-0.5 text-xs bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50"
-                    >
-                      <IconRefresh className={`w-3 h-3 ${isRefreshing ? 'animate-spin' : ''}`} />
-                      {isRefreshing ? 'Refreshing...' : 'Refresh'}
-                    </button>
-                  </div>
-                  <div className="text-xs text-blue-600 dark:text-blue-400 space-y-0.5">
-                    <div>Frontend Credits: {credits}</div>
-                    <div>User Object Credits: {user?.credits || 'undefined'}</div>
-                    <div>Token Balance: {user?.tokens?.balance || 'undefined'}</div>
-                    <div>Free Tokens: {user?.tokens?.freeTokens || 'undefined'}</div>
-                    <div>Paid Tokens: {user?.tokens?.paidTokens || 'undefined'}</div>
-                    <div>Transactions: {user?.tokens?.transactions?.length || 0} records</div>
-                    <div>Current Plan: {user?.currentPlan ? 'Premium' : 'Free'}</div>
-                    <div>User Role: {user?.role || 'user'}</div>
-                    <div>User ID: {user?._id || user?.id || 'undefined'}</div>
-                  </div>
-                </div>
+                <WalletDisplay
+                  walletState={walletStateFromUser}
+                  onWalletUpdate={() => {}}
+                  onUpgradeClick={onUpgradeClick}
+                />
               </div>
             </div>
 
-            <div className="space-y-3">
-              {/* Premium Features */}
-              <div className="p-3 rounded-lg bg-white/40 dark:bg-gray-700/40 border border-white/10">
-                <h3 className="text-sm font-medium text-neutral-800 dark:text-neutral-100 flex items-center gap-2">
-                  ✨ Premium Features
+            {/* Right Column: Profile, Stats, Appearance */}
+            <div className="space-y-4">
+              {/* Account Profile */}
+              <div className="p-4 rounded-xl bg-neutral-50 dark:bg-neutral-800/50 border border-neutral-200 dark:border-neutral-800">
+                <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100 mb-3 flex items-center gap-2">
+                  <IconUser className="w-4 h-4 text-purple-600 dark:text-purple-400" />
+                  Account Information
                 </h3>
-                <div className="mt-2 space-y-1.5">
-                  <div className="flex items-center justify-between text-sm">
-                    <span className="text-neutral-600 dark:text-neutral-400">GPT-4 & Claude Access</span>
-                    <span className={`px-2 py-1 rounded-full text-xs ${(user?.currentPlan && user?.currentPlan !== null) ? 'bg-green-100 text-green-700 dark:bg-green-900/20 dark:text-green-400' : 'bg-gray-100 text-gray-500 dark:bg-gray-700 dark:text-gray-400'}`}>
-                      {(user?.currentPlan && user?.currentPlan !== null) ? 'Enabled' : 'Upgrade'}
+                <div className="space-y-2.5 text-sm">
+                  <div className="flex justify-between gap-3">
+                    <span className="text-neutral-500 dark:text-neutral-400">Name</span>
+                    <span className="font-medium text-neutral-900 dark:text-neutral-100 truncate">
+                      {user?.name || 'Guest'}
                     </span>
                   </div>
-                  <div className="flex items-center justify-between text-sm">
-                    <span className="text-neutral-600 dark:text-neutral-400">Priority Queue</span>
-                    <span className={`px-2 py-1 rounded-full text-xs ${(user?.currentPlan && user?.currentPlan !== null) ? 'bg-green-100 text-green-700 dark:bg-green-900/20 dark:text-green-400' : 'bg-gray-100 text-gray-500 dark:bg-gray-700 dark:text-gray-400'}`}>
-                      {(user?.currentPlan && user?.currentPlan !== null) ? 'Enabled' : 'Upgrade'}
+                  <div className="flex justify-between gap-3">
+                    <span className="text-neutral-500 dark:text-neutral-400">Email</span>
+                    <span className="font-medium text-neutral-900 dark:text-neutral-100 truncate">
+                      {user?.email || 'Not signed in'}
                     </span>
                   </div>
-                  <div className="flex items-center justify-between text-sm">
-                    <span className="text-neutral-600 dark:text-neutral-400">Higher Rate Limits</span>
-                    <span className={`px-2 py-1 rounded-full text-xs ${(user?.currentPlan && user?.currentPlan !== null) ? 'bg-green-100 text-green-700 dark:bg-green-900/20 dark:text-green-400' : 'bg-gray-100 text-gray-500 dark:bg-gray-700 dark:text-gray-400'}`}>
-                      {(user?.currentPlan && user?.currentPlan !== null) ? 'Enabled' : 'Upgrade'}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between text-sm">
-                    <span className="text-neutral-600 dark:text-neutral-400">Advanced Models</span>
-                    <span className={`px-2 py-1 rounded-full text-xs ${(user?.currentPlan && user?.currentPlan !== null) ? 'bg-green-100 text-green-700 dark:bg-green-900/20 dark:text-green-400' : 'bg-gray-100 text-gray-500 dark:bg-gray-700 dark:text-gray-400'}`}>
-                      {(user?.currentPlan && user?.currentPlan !== null) ? 'Enabled' : 'Upgrade'}
-                    </span>
-                  </div>
-                  {(!user?.currentPlan || user?.currentPlan === null) && (
-                    <button
-                      onClick={onUpgradeClick}
-                      className="w-full mt-2 px-3 py-1.5 bg-gradient-to-r from-purple-600 to-blue-600 hover:from-purple-700 hover:to-blue-700 text-white rounded text-sm transition-all duration-200"
+                  <div className="flex justify-between items-center gap-3">
+                    <span className="text-neutral-500 dark:text-neutral-400">Role</span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-xs font-medium capitalize ${
+                        user?.role === 'admin'
+                          ? 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300'
+                          : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300'
+                      }`}
                     >
-                      Unlock Premium Features
-                    </button>
-                  )}
+                      {user?.role || 'user'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-3">
+                    <span className="text-neutral-500 dark:text-neutral-400">Member since</span>
+                    <span className="font-medium text-neutral-900 dark:text-neutral-100 tabular-nums">
+                      {user?.createdAt ? new Date(user.createdAt).toLocaleDateString() : 'N/A'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between items-center gap-3">
+                    <span className="text-neutral-500 dark:text-neutral-400">Status</span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-xs font-medium ${
+                        user?.isActive !== false
+                          ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300'
+                          : 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300'
+                      }`}
+                    >
+                      {user?.isActive !== false ? 'Active' : 'Inactive'}
+                    </span>
+                  </div>
                 </div>
               </div>
 
               {/* Usage Statistics */}
-              <div className="p-3 rounded-lg bg-white/40 dark:bg-gray-700/40 border border-white/10">
-                <h3 className="text-sm font-medium text-neutral-800 dark:text-neutral-100">Usage Statistics</h3>
-                <div className="mt-2 space-y-2">
-                  <div className="flex justify-between text-sm">
-                    <span className="text-neutral-600 dark:text-neutral-400">Total Requests</span>
-                    <span className="font-medium text-neutral-900 dark:text-neutral-100">
-                      {user?.usage?.totalRequests || user?.stats?.messagesGenerated || 0}
+              <div className="p-4 rounded-xl bg-neutral-50 dark:bg-neutral-800/50 border border-neutral-200 dark:border-neutral-800">
+                <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100 mb-3 flex items-center gap-2">
+                  <IconChartBar className="w-4 h-4 text-purple-600 dark:text-purple-400" />
+                  Usage Summary
+                </h3>
+                <div className="space-y-2.5 text-sm">
+                  <div className="flex justify-between">
+                    <span className="text-neutral-500 dark:text-neutral-400">Total Requests</span>
+                    <span className="font-medium text-neutral-900 dark:text-neutral-100 tabular-nums">
+                      {(user?.usage?.totalRequests ?? user?.stats?.messagesGenerated ?? 0).toLocaleString()}
                     </span>
                   </div>
-                  <div className="flex justify-between text-sm">
-                    <span className="text-neutral-600 dark:text-neutral-400">Tokens Used</span>
-                    <span className="font-medium text-neutral-900 dark:text-neutral-100">
-                      {user?.tokens?.totalUsed || user?.usage?.totalTokens || user?.stats?.tokensUsed || 0}
+                  <div className="flex justify-between">
+                    <span className="text-neutral-500 dark:text-neutral-400">Tokens Consumed</span>
+                    <span className="font-medium text-neutral-900 dark:text-neutral-100 tabular-nums">
+                      {(
+                        user?.tokens?.totalUsed ??
+                        user?.usage?.totalTokens ??
+                        user?.stats?.tokensUsed ??
+                        0
+                      ).toLocaleString()}
                     </span>
                   </div>
-                  <div className="flex justify-between text-sm">
-                    <span className="text-neutral-600 dark:text-neutral-400">Total Cost</span>
-                    <span className="font-medium text-neutral-900 dark:text-neutral-100">
-                      ${(user?.usage?.totalCost || user?.stats?.totalCost?.usd || 0).toFixed(2)}
+                  <div className="flex justify-between">
+                    <span className="text-neutral-500 dark:text-neutral-400">Estimated Spend</span>
+                    <span className="font-medium text-neutral-900 dark:text-neutral-100 tabular-nums">
+                      ${Number(user?.usage?.totalCost ?? user?.stats?.totalCost?.usd ?? 0).toFixed(4)}
                     </span>
                   </div>
-                  {user?.planHistory && user.planHistory.length > 0 && (
-                    <div className="pt-2 border-t border-neutral-200 dark:border-neutral-600">
-                      <div className="flex justify-between text-sm">
-                        <span className="text-neutral-600 dark:text-neutral-400">Plan Purchases</span>
-                        <span className="font-medium text-neutral-900 dark:text-neutral-100">
-                          {user.planHistory.filter(p => p.status === 'completed').length}
-                        </span>
-                      </div>
+                  {completedPurchases > 0 && (
+                    <div className="flex justify-between pt-2 border-t border-neutral-200 dark:border-neutral-700">
+                      <span className="text-neutral-500 dark:text-neutral-400">Plan Purchases</span>
+                      <span className="font-medium text-neutral-900 dark:text-neutral-100 tabular-nums">
+                        {completedPurchases}
+                      </span>
                     </div>
                   )}
                 </div>
               </div>
 
-              {/* Appearance */}
-              <div className="p-3 rounded-lg bg-white/40 dark:bg-gray-700/40 border border-white/10">
-                <h3 className="text-sm font-medium text-neutral-800 dark:text-neutral-100">Appearance</h3>
-                <div className="mt-1 text-sm text-neutral-600 dark:text-neutral-400">
-                  Theme: {user?.preferences?.theme || 'auto'}
+              {/* Appearance & Upgrade */}
+              <div className="p-4 rounded-xl bg-neutral-50 dark:bg-neutral-800/50 border border-neutral-200 dark:border-neutral-800 space-y-3">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100 flex items-center gap-2">
+                      <IconPalette className="w-4 h-4 text-purple-600 dark:text-purple-400" />
+                      Appearance
+                    </h3>
+                    <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
+                      Switch between light and dark theme
+                    </p>
+                  </div>
+                  <ThemeToggle size="sm" />
                 </div>
-                <div className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
-                  Advanced theme customization available in premium plans.
-                </div>
+
+                {!hasPaidPlan && typeof onUpgradeClick === 'function' && (
+                  <button
+                    type="button"
+                    onClick={onUpgradeClick}
+                    className={`w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-purple-600 hover:bg-purple-700 text-white rounded-xl text-sm font-semibold ${BTN_INTERACTION}`}
+                  >
+                    <IconSparkles className="w-4 h-4" />
+                    <span>Explore Paid Plans &amp; Top-Ups</span>
+                  </button>
+                )}
               </div>
-            </div>
             </div>
           </div>
         </div>

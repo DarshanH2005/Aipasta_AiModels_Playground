@@ -9,7 +9,7 @@ const {
   validateLogin, 
   validatePasswordChange 
 } = require('../middleware/validation');
-const { authenticateToken } = require('../middleware/auth');
+const { authenticateToken, optionalAuth } = require('../middleware/auth');
 
 const { OAuth2Client } = require('google-auth-library');
 
@@ -21,16 +21,17 @@ const googleClient = process.env.GOOGLE_CLIENT_ID ? new OAuth2Client(process.env
 // Generate JWT token
 const generateToken = (id) => {
   return jwt.sign({ id }, process.env.JWT_SECRET, {
-    expiresIn: process.env.JWT_EXPIRES_IN || '7d'
+    expiresIn: process.env.JWT_EXPIRE || process.env.JWT_EXPIRES_IN || '7d'
   });
 };
 
 // Send token response
 const createSendToken = (user, statusCode, res, message = 'Success') => {
   const token = generateToken(user._id);
+  const cookieDays = parseInt(process.env.JWT_COOKIE_EXPIRES_IN, 10) || 7;
   
   const cookieOptions = {
-    expires: new Date(Date.now() + (process.env.JWT_COOKIE_EXPIRES_IN || 7) * 24 * 60 * 60 * 1000),
+    expires: new Date(Date.now() + cookieDays * 24 * 60 * 60 * 1000),
     httpOnly: true,
     secure: process.env.NODE_ENV === 'production',
     sameSite: 'strict'
@@ -146,11 +147,13 @@ const login = async (req, res, next) => {
 
 // @desc    Logout user
 // @route   POST /api/auth/logout
-// @access  Private
+// @access  Public / Optional Auth
 const logout = (req, res) => {
   res.cookie('jwt', 'loggedout', {
     expires: new Date(Date.now() + 10 * 1000),
-    httpOnly: true
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'strict'
   });
   
   res.status(200).json({ 
@@ -164,7 +167,7 @@ const logout = (req, res) => {
 // @access  Private
 const getMe = async (req, res, next) => {
   try {
-    const user = await User.findById(req.user.id);
+    const user = await User.findById(req.user.id).populate('currentPlan');
     if (!user) {
       return next(new AppError('User not found', 404));
     }
@@ -236,8 +239,8 @@ const forgotPassword = async (req, res, next) => {
         });
       }
     } catch (err) {
-      user.passwordResetToken = undefined;
-      user.passwordResetExpires = undefined;
+      user.resetPasswordToken = undefined;
+      user.resetPasswordExpire = undefined;
       await user.save({ validateBeforeSave: false });
 
       return next(new AppError('There was an error sending the email. Try again later.', 500));
@@ -274,6 +277,10 @@ const googleLogin = async (req, res, next) => {
       return next(new AppError('Invalid Google token payload', 400));
     }
 
+    if (payload.email_verified !== true) {
+      return next(new AppError('Google account email is not verified', 401));
+    }
+
     const email = payload.email.toLowerCase();
     const name = payload.name || payload.given_name || 'Google User';
     const avatar = payload.picture || null;
@@ -282,12 +289,16 @@ const googleLogin = async (req, res, next) => {
     let user = await User.findOne({ email });
 
     if (user) {
-      // If found, allow login regardless of provider (per requirements)
-      // Optionally update authProvider to 'google' if not set
-      if (user.authProvider !== 'google') {
-        user.authProvider = 'google';
-        // don't modify password
-        try { await user.save({ validateBeforeSave: false }); } catch (e) { /* ignore */ }
+      if (!user.isActive) {
+        return next(new AppError('Your account has been deactivated. Please contact support.', 401));
+      }
+
+      // Preserve existing authProvider (never overwrite local password account authProvider)
+      if (!user.emailVerifiedAt) {
+        user.emailVerifiedAt = new Date();
+      }
+      if (!user.avatar && avatar) {
+        user.avatar = avatar;
       }
 
       // Update last active and login count safely
@@ -309,6 +320,7 @@ const googleLogin = async (req, res, next) => {
       email,
       avatar,
       authProvider: 'google',
+      emailVerifiedAt: new Date(),
       credits: 10000,
       tokens: {
         balance: 10000,
@@ -332,7 +344,7 @@ const googleLogin = async (req, res, next) => {
 
     return createSendToken(newUser, 201, res, 'User created and logged in (Google)');
   } catch (error) {
-    console.error('Google login error:', error);
+    console.error('Google login error:', error.message);
     return next(new AppError('Failed to authenticate with Google', 400));
   }
 };
@@ -342,6 +354,11 @@ const googleLogin = async (req, res, next) => {
 // @access  Public
 const resetPassword = async (req, res, next) => {
   try {
+    const { password } = req.body;
+    if (!password || typeof password !== 'string' || password.length < 8) {
+      return next(new AppError('Password must be at least 8 characters long', 400));
+    }
+
     // Get user based on token
     const hashedToken = crypto
       .createHash('sha256')
@@ -349,8 +366,8 @@ const resetPassword = async (req, res, next) => {
       .digest('hex');
 
     const user = await User.findOne({
-      passwordResetToken: hashedToken,
-      passwordResetExpires: { $gt: Date.now() }
+      resetPasswordToken: hashedToken,
+      resetPasswordExpire: { $gt: Date.now() }
     });
 
     // If token has not expired and there is a user, set new password
@@ -358,9 +375,9 @@ const resetPassword = async (req, res, next) => {
       return next(new AppError('Token is invalid or has expired', 400));
     }
 
-    user.password = req.body.password;
-    user.passwordResetToken = undefined;
-    user.passwordResetExpires = undefined;
+    user.password = password;
+    user.resetPasswordToken = undefined;
+    user.resetPasswordExpire = undefined;
     user.passwordChangedAt = new Date();
     await user.save();
 
@@ -407,9 +424,10 @@ const refreshToken = async (req, res, next) => {
 const deductCredits = async (req, res, next) => {
   try {
     const { amount } = req.body;
-    
-    if (!amount || amount <= 0) {
-      return next(new AppError('Invalid credit amount', 400));
+    const parsedAmount = Number(amount);
+
+    if (!Number.isInteger(parsedAmount) || parsedAmount <= 0 || parsedAmount > 1000000) {
+      return next(new AppError('Amount must be a positive integer', 400));
     }
 
     const user = await User.findById(req.user._id || req.user.id);
@@ -417,19 +435,27 @@ const deductCredits = async (req, res, next) => {
       return next(new AppError('User not found', 404));
     }
 
-    if (user.credits < amount) {
-      return next(new AppError('Insufficient credits', 403));
+    const currentBalance = user.tokens?.balance ?? user.credits ?? 0;
+    if (currentBalance < parsedAmount) {
+      const err = new AppError('Insufficient credits', 402);
+      err.code = 'INSUFFICIENT_TOKENS';
+      return next(err);
     }
 
-    user.credits -= amount;
-    await user.save();
+    await user.deductTokens(parsedAmount, 'free', { description: 'Credit deduction' });
 
     res.status(200).json({
       status: 'success',
       message: 'Credits deducted successfully',
       data: {
         creditsRemaining: user.credits,
-        creditsDeducted: amount
+        creditsDeducted: parsedAmount,
+        tokens: {
+          balance: user.tokens.balance,
+          freeTokens: user.tokens.freeTokens,
+          paidTokens: user.tokens.paidTokens,
+          totalUsed: user.tokens.totalUsed
+        }
       }
     });
   } catch (error) {
@@ -450,7 +476,13 @@ const getCredits = async (req, res, next) => {
     res.status(200).json({
       status: 'success',
       data: {
-        credits: user.credits
+        credits: user.credits,
+        tokens: {
+          balance: user.tokens?.balance ?? user.credits,
+          freeTokens: user.tokens?.freeTokens ?? 0,
+          paidTokens: user.tokens?.paidTokens ?? 0,
+          totalUsed: user.tokens?.totalUsed ?? 0
+        }
       }
     });
   } catch (error) {
@@ -460,7 +492,7 @@ const getCredits = async (req, res, next) => {
 router.post('/register', validateRegister, register);
 router.post('/login', validateLogin, login);
 router.post('/google', googleLogin);
-router.post('/logout', logout);
+router.post('/logout', optionalAuth, logout);
 router.get('/me', authenticateToken, getMe);
 router.get('/credits', authenticateToken, getCredits);
 router.post('/deduct-credits', authenticateToken, deductCredits);

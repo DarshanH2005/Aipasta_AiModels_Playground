@@ -1,15 +1,26 @@
-import React, { useState, useEffect } from 'react';
-import { buildApiUrl } from '../../lib/api-client.js';
+import React, { useState, useEffect, useCallback } from 'react';
+import { buildApiUrl, getAuthToken } from '../../lib/api-client.js';
 import { useAuth } from '../../contexts/AuthContext.js';
-import { IconCurrency, IconCheck, IconStar, IconBolt, IconShield, IconRocket, IconX } from '@tabler/icons-react';
+import { useToast } from './ToastNotifications.jsx';
+import {
+  IconCheck,
+  IconStar,
+  IconBolt,
+  IconShield,
+  IconRocket,
+  IconX,
+  IconLock,
+} from '@tabler/icons-react';
 
-// Helper for safe response parsing
+const BTN_INTERACTION =
+  'transition-[transform,background-color,color,opacity,box-shadow] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-neutral-900';
+
 async function safeParseResponse(response) {
   try {
     const text = await response.text();
     try {
       return JSON.parse(text);
-    } catch (e) {
+    } catch {
       return { __nonJson: true, text };
     }
   } catch (err) {
@@ -21,493 +32,393 @@ const PlansModal = ({ isOpen, onClose, onPlanSelect }) => {
   const [plans, setPlans] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
-  const [selectedPlan, setSelectedPlan] = useState(null);
-  const [purchasing, setPurchasing] = useState(false);
-  const { user } = useAuth();
+  const [purchasingPlanId, setPurchasingPlanId] = useState(null);
+
+  const { user, refreshUser } = useAuth();
+  const toast = useToast();
+
+  const loadPlans = useCallback(async () => {
+    try {
+      setLoading(true);
+      setError(null);
+      const response = await fetch(buildApiUrl('/api/plans'), {
+        credentials: 'include',
+      });
+      const data = await safeParseResponse(response);
+      if (data?.__nonJson) {
+        throw new Error('Unexpected response when loading plans');
+      }
+      if (response.ok && data.status === 'success') {
+        setPlans(Array.isArray(data.data?.plans) ? data.data.plans : []);
+      } else {
+        setError(data?.message || 'Failed to load plans');
+      }
+    } catch (err) {
+      console.error('Error loading plans:', err);
+      setError(err?.message || 'Failed to load plans');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     if (isOpen) {
       loadPlans();
     }
-  }, [isOpen]);
+  }, [isOpen, loadPlans]);
 
-  const loadPlans = async () => {
-    try {
-      setLoading(true);
-  // Use buildApiUrl to construct a backend URL that respects NEXT_PUBLIC_API_URL or origin
-  const plansUrl = buildApiUrl('/api/plans');
-  const response = await fetch(plansUrl, { credentials: 'include' });
-      const data = await safeParseResponse(response);
-      if (data && data.__nonJson) {
-        console.warn('Non-JSON plans response', data.text?.slice?.(0,200));
-        throw new Error('Non-JSON response when loading plans');
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        onClose?.();
       }
-      
-      if (data.status === 'success') {
-        setPlans(data.data.plans);
-      } else {
-        setError('Failed to load plans');
-      }
-    } catch (err) {
-      console.error('Error loading plans:', err);
-      setError('Failed to load plans');
-    } finally {
-      setLoading(false);
-    }
-  };
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
 
   const handlePurchase = async (plan) => {
+    const token = getAuthToken();
+    if (!token) {
+      toast.error('Please sign in to activate or purchase a plan.');
+      return;
+    }
+
+    setPurchasingPlanId(plan._id);
     try {
-      setPurchasing(true);
-      // For free plans, fallback to mock purchase endpoint which credits tokens server-side
+      // Free starter plans activate directly
       if (plan.priceINR === 0) {
-        const purchaseUrl = buildApiUrl(`/api/plans/${plan._id}/purchase`);
-        const response = await fetch(purchaseUrl, {
+        const response = await fetch(buildApiUrl(`/api/plans/${plan._id}/purchase`), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'Authorization': `Bearer ${localStorage.getItem('authToken')}`
+            Authorization: `Bearer ${token}`,
           },
-          body: JSON.stringify({ paymentMethod: 'mock' })
+          body: JSON.stringify({ paymentMethod: 'free' }),
         });
         const result = await safeParseResponse(response);
-        if (result && result.__nonJson) throw new Error('Non-JSON response from purchase endpoint');
-        if (result.status === 'success') {
-          if (onPlanSelect) onPlanSelect(result.data);
-          alert(`Successfully activated ${plan.displayName}!${plan.tokens > 0 ? ` You received ${plan.tokens.toLocaleString()} tokens.` : ''}`);
-          onClose();
-          return;
+        if (!response.ok || result?.__nonJson || result.status !== 'success') {
+          throw new Error(result?.message || 'Plan activation failed');
         }
-        throw new Error(result.message || 'Purchase failed');
+        await refreshUser?.();
+        onPlanSelect?.(result.data);
+        toast.success(
+          `Activated ${plan.displayName}${
+            plan.tokens > 0 ? ` (+${plan.tokens.toLocaleString()} tokens)` : ''
+          }`
+        );
+        setPurchasingPlanId(null);
+        onClose?.();
+        return;
       }
 
-      // Paid plan: create server-side Razorpay order
-      const createOrderUrl = buildApiUrl(`/api/plans/${plan._id}/create-order`);
-      const createRes = await fetch(createOrderUrl, {
+      // Paid plans create a Razorpay order server-side
+      const createRes = await fetch(buildApiUrl(`/api/plans/${plan._id}/create-order`), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${localStorage.getItem('authToken')}`
-        }
+          Authorization: `Bearer ${token}`,
+        },
       });
       const createResult = await safeParseResponse(createRes);
-      if (createResult && createResult.__nonJson) throw new Error('Non-JSON response from create-order');
-      if (createResult.status !== 'success' || !createResult.data) throw new Error(createResult.message || 'Failed to create order');
+      if (
+        !createRes.ok ||
+        createResult?.__nonJson ||
+        createResult.status !== 'success' ||
+        !createResult.data
+      ) {
+        throw new Error(createResult?.message || 'Failed to create payment order');
+      }
 
       const { orderId, amount, currency, razorpayKey } = createResult.data;
 
-      // Load Razorpay script dynamically
       await new Promise((resolve, reject) => {
         if (window.Razorpay) return resolve();
-        const s = document.createElement('script');
-        s.src = 'https://checkout.razorpay.com/v1/checkout.js';
-        s.async = true;
-        s.onload = resolve;
-        s.onerror = () => reject(new Error('Failed to load Razorpay script'));
-        document.body.appendChild(s);
+        const script = document.createElement('script');
+        script.src = 'https://checkout.razorpay.com/v1/checkout.js';
+        script.async = true;
+        script.onload = resolve;
+        script.onerror = () => reject(new Error('Failed to load Razorpay checkout'));
+        document.body.appendChild(script);
       });
 
       const options = {
         key: razorpayKey,
-        amount: amount,
-        currency: currency,
+        amount,
+        currency,
         name: 'AI Pasta',
         description: plan.displayName,
         order_id: orderId,
-        handler: async function (response) {
+        modal: {
+          ondismiss: () => {
+            setPurchasingPlanId(null);
+          },
+        },
+        handler: async (response) => {
           try {
-            // Get fresh auth token (in case it expired during payment)
-            const currentToken = localStorage.getItem('authToken');
+            const currentToken = getAuthToken();
             if (!currentToken) {
-              throw new Error('Authentication token missing. Please login again.');
+              throw new Error('Authentication session expired. Please sign in again.');
             }
 
-            console.log('🔍 Payment verification data:', {
-              payment_id: response.razorpay_payment_id,
-              order_id: response.razorpay_order_id,
-              signature: response.razorpay_signature ? 'Present' : 'Missing',
-              plan_id: plan._id
-            });
-
-            // Verify payment with backend
-            const verifyUrl = buildApiUrl(`/api/plans/${plan._id}/verify-payment`);
-            const verifyRes = await fetch(verifyUrl, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${currentToken}`
-              },
-              body: JSON.stringify({
-                razorpay_payment_id: response.razorpay_payment_id,
-                razorpay_order_id: response.razorpay_order_id,
-                razorpay_signature: response.razorpay_signature
-              })
-            });
-            console.log('🔍 Verification response status:', verifyRes.status);
-            
-            if (!verifyRes.ok) {
-              let errorMessage = `Verification failed (${verifyRes.status})`;
-              try {
-                const errorJson = await verifyRes.json();
-                errorMessage = errorJson.message || errorJson.error || errorMessage;
-              } catch (e) {
-                // If JSON parse fails, try text
-                try {
-                    const errorText = await verifyRes.text();
-                    errorMessage = errorText || errorMessage;
-                } catch (textErr) {
-                    // Ignore text parse error
-                }
+            const verifyRes = await fetch(
+              buildApiUrl(`/api/plans/${plan._id}/verify-payment`),
+              {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${currentToken}`,
+                },
+                body: JSON.stringify({
+                  razorpay_payment_id: response.razorpay_payment_id,
+                  razorpay_order_id: response.razorpay_order_id,
+                  razorpay_signature: response.razorpay_signature,
+                }),
               }
-              
-              console.error('❌ Verification failed:', {
-                status: verifyRes.status,
-                statusText: verifyRes.statusText,
-                message: errorMessage
-              });
-              throw new Error(errorMessage);
-            }
+            );
 
             const verifyResult = await safeParseResponse(verifyRes);
-            if (verifyResult && verifyResult.__nonJson) throw new Error('Non-JSON response from verify endpoint');
-            if (verifyResult.status === 'success') {
-              console.log('✅ Payment verification successful:', verifyResult);
-              if (onPlanSelect) onPlanSelect(verifyResult.data);
-              alert(`Payment successful — ${plan.tokens.toLocaleString()} tokens credited.`);
-              onClose();
-            } else {
-              throw new Error(verifyResult.message || 'Verification failed');
+            if (!verifyRes.ok || verifyResult?.__nonJson || verifyResult.status !== 'success') {
+              throw new Error(
+                verifyResult?.message || `Verification failed (${verifyRes.status})`
+              );
             }
+
+            if (verifyResult.data?.user) {
+              window.dispatchEvent(
+                new CustomEvent('aiPasta:userUpdated', { detail: verifyResult.data.user })
+              );
+            }
+            await refreshUser?.();
+            onPlanSelect?.(verifyResult.data);
+            toast.success(
+              `Payment verified — ${plan.tokens.toLocaleString()} tokens credited.`
+            );
+            onClose?.();
           } catch (err) {
             console.error('Verification error:', err);
-            alert(`Payment verification failed: ${err.message}`);
+            toast.error(`Payment verification failed: ${err?.message || 'Unknown error'}`);
+          } finally {
+            setPurchasingPlanId(null);
           }
         },
         prefill: {
           name: user?.name || '',
           email: user?.email || '',
-          contact: user?.phone || ''
         },
         notes: {
-          plan_id: plan._id
+          plan_id: plan._id,
         },
         theme: {
-          color: '#6D28D9'
-        }
+          color: '#7C3AED',
+        },
       };
 
       const rzp = new window.Razorpay(options);
+      rzp.on?.('payment.failed', (failResp) => {
+        setPurchasingPlanId(null);
+        toast.error(failResp?.error?.description || 'Payment failed. Please try again.');
+      });
       rzp.open();
-      
     } catch (err) {
       console.error('Purchase error:', err);
-      const errorMessage = err.message || 'Purchase failed. Please try again.';
-      console.log('Detailed error info:', {
-        planId: plan._id,
-        planPrice: plan.priceINR,
-        token: localStorage.getItem('authToken') ? 'Present' : 'Missing',
-        error: errorMessage
-      });
-      alert(`Error: ${errorMessage}`);
-    } finally {
-      setPurchasing(false);
+      toast.error(err?.message || 'Purchase failed. Please try again.');
+      setPurchasingPlanId(null);
     }
   };
 
   const getPlanIcon = (modelType) => {
     switch (modelType) {
       case 'free':
-        return <IconBolt className="w-6 h-6" />;
+        return <IconBolt className="w-5 h-5" />;
       case 'paid':
-        return <IconRocket className="w-6 h-6" />;
+        return <IconRocket className="w-5 h-5" />;
       case 'premium':
-        return <IconShield className="w-6 h-6" />;
+        return <IconShield className="w-5 h-5" />;
       default:
-        return <IconStar className="w-6 h-6" />;
-    }
-  };
-
-  const getPlanColor = (modelType) => {
-    switch (modelType) {
-      case 'free':
-        return 'blue';
-      case 'paid':
-        return 'purple';
-      case 'premium':
-        return 'gold';
-      default:
-        return 'gray';
+        return <IconStar className="w-5 h-5" />;
     }
   };
 
   const formatTokens = (tokens) => {
-    if (tokens >= 1000000) {
-      return `${(tokens / 1000000).toFixed(0)}M`;
-    } else if (tokens >= 1000) {
-      return `${(tokens / 1000).toFixed(0)}K`;
-    }
-    return tokens.toString();
-  };
-
-  // Get savings percentage compared to the most expensive plan
-  const getSavingsPercent = (currentPrice, highestPrice) => {
-    if (currentPrice === 0 || currentPrice >= highestPrice) return null;
-    return Math.round(((highestPrice - currentPrice) / highestPrice) * 100);
-  };
-
-  // Get plan urgency text
-  const getUrgencyText = (planName) => {
-    const urgencyTexts = {
-      'pocket-pack': '🔥 LIMITED TIME: ₹39 only!',
-      'pro-essential': '⏰ Most Popular Choice!',
-      'pro-unlimited': '🚀 Best Value for Professionals!',
-      'enterprise': '💼 Custom Solutions Available!'
-    };
-    return urgencyTexts[planName] || '';
-  };
-
-  // Get social proof text
-  const getSocialProof = (planName) => {
-    const proofTexts = {
-      'pocket-pack': '🎯 2,847+ users chose this',
-      'starter-boost': '👥 Perfect for students',
-      'pro-essential': '⭐ #1 Choice for professionals',
-      'pro-unlimited': '🏆 Trusted by 500+ businesses'
-    };
-    return proofTexts[planName] || '';
+    const n = Number(tokens) || 0;
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(0)}M`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(0)}K`;
+    return n.toString();
   };
 
   if (!isOpen) return null;
 
+  const currentPlanId =
+    typeof user?.currentPlan === 'object' ? user.currentPlan?._id : user?.currentPlan;
+
   return (
-    <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
-      <div className="bg-white dark:bg-neutral-800 rounded-2xl max-w-6xl w-full max-h-[90vh] overflow-auto">
-        {/* Header with conversion psychology */}
-        <div className="relative bg-gradient-to-r from-purple-600 to-pink-600 text-white p-6">
-          <div className="text-center">
-            <h2 className="text-3xl font-bold mb-2">
-              🚀 Unlock Your AI Superpowers!
+    <div
+      className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50 p-3 sm:p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="plans-modal-title"
+      onClick={onClose}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-2xl max-w-6xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl"
+      >
+        {/* Sticky Header */}
+        <div className="flex items-center justify-between gap-4 px-5 py-4 sm:px-6 bg-gradient-to-r from-purple-600 to-indigo-600 text-white flex-shrink-0">
+          <div>
+            <h2 id="plans-modal-title" className="text-xl sm:text-2xl font-bold">
+              Choose Your Token Plan
             </h2>
-            <p className="text-purple-100 text-lg mb-1">
-              Join 10,000+ users already using premium AI
-            </p>
-            <p className="text-sm text-purple-200">
-              ⏰ Limited time: Get premium AI for the price of a coffee!
+            <p className="text-xs sm:text-sm text-purple-100 mt-0.5">
+              Unlock paid and multimodal models with instant token top-ups
             </p>
           </div>
           <button
+            type="button"
             onClick={onClose}
-            className="absolute top-4 right-4 p-2 hover:bg-white/10 rounded-lg transition-colors"
+            aria-label="Close plans modal"
+            className={`p-2 hover:bg-white/15 rounded-lg ${BTN_INTERACTION}`}
           >
             <IconX className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Content */}
-        <div className="p-6">
+        {/* Scrollable Grid */}
+        <div className="flex-1 min-h-0 overflow-y-auto scrollbar-custom p-5 sm:p-6">
           {loading ? (
-            <div className="flex items-center justify-center py-12">
-              <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-purple-600"></div>
-              <span className="ml-3 text-neutral-600 dark:text-neutral-400">Loading plans...</span>
+            <div className="flex items-center justify-center py-14">
+              <div className="animate-spin rounded-full h-7 w-7 border-2 border-purple-600 border-t-transparent" />
+              <span className="ml-3 text-sm text-neutral-600 dark:text-neutral-400">
+                Loading plans...
+              </span>
             </div>
           ) : error ? (
-            <div className="text-center py-12">
-              <p className="text-red-600 dark:text-red-400">{error}</p>
+            <div className="text-center py-12 space-y-3">
+              <p className="text-sm text-red-600 dark:text-red-400">{error}</p>
               <button
+                type="button"
                 onClick={loadPlans}
-                className="mt-4 px-4 py-2 bg-purple-600 text-white rounded-lg hover:bg-purple-700"
+                className={`px-4 py-2 bg-purple-600 hover:bg-purple-700 text-white rounded-xl text-sm font-medium ${BTN_INTERACTION}`}
               >
                 Try Again
               </button>
             </div>
+          ) : plans.length === 0 ? (
+            <div className="text-center py-12 text-sm text-neutral-500 dark:text-neutral-400">
+              No plans are currently available.
+            </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
               {plans.map((plan) => {
-                const color = getPlanColor(plan.modelType);
-                const isPocketPack = plan.name === 'pocket-pack';
-                const isProEssential = plan.modelType === 'paid';
-                const isPopular = isPocketPack || isProEssential;
-                const highestPrice = Math.max(...plans.map(p => p.priceINR));
-                const savings = getSavingsPercent(plan.priceINR, highestPrice);
-                const urgencyText = getUrgencyText(plan.name);
-                const socialProof = getSocialProof(plan.name);
-                
+                const isCurrent = Boolean(currentPlanId && currentPlanId === plan._id);
+                const isRecommended = plan.modelType === 'paid' || plan.name === 'pro-essential';
+                const isThisPurchasing = purchasingPlanId === plan._id;
+                const anyPurchasing = purchasingPlanId !== null;
+
                 return (
                   <div
                     key={plan._id}
-                    className={`relative border-2 rounded-xl p-6 transition-all duration-300 hover:scale-[1.02] hover:shadow-2xl ${
-                      isPocketPack 
-                        ? 'border-orange-400 bg-gradient-to-br from-orange-50 to-red-50 dark:from-orange-900/20 dark:to-red-900/20 shadow-orange-200 transform scale-105' 
-                        : isProEssential
-                        ? 'border-purple-500 bg-gradient-to-br from-purple-50 to-pink-50 dark:from-purple-900/20 dark:to-pink-900/20 shadow-purple-200'
-                        : 'border-neutral-200 dark:border-neutral-700 hover:border-neutral-300 dark:hover:border-neutral-600'
+                    className={`relative rounded-xl border p-5 flex flex-col justify-between transition-[border-color,box-shadow] duration-150 ${
+                      isRecommended
+                        ? 'border-purple-500 bg-purple-50/40 dark:bg-purple-900/15 shadow-md ring-1 ring-purple-500/20'
+                        : 'border-neutral-200 dark:border-neutral-800 bg-neutral-50/50 dark:bg-neutral-800/40'
                     }`}
                   >
-                    {/* Urgency Badge */}
-                    {urgencyText && (
-                      <div className="absolute -top-3 left-1/2 transform -translate-x-1/2 z-10">
-                        <span className={`px-3 py-1 rounded-full text-xs font-bold animate-pulse ${
-                          isPocketPack 
-                            ? 'bg-gradient-to-r from-orange-500 to-red-500 text-white'
-                            : 'bg-gradient-to-r from-purple-500 to-pink-500 text-white'
-                        }`}>
-                          {urgencyText}
-                        </span>
-                      </div>
-                    )}
-
-                    {/* Savings Badge */}
-                    {savings && savings > 0 && (
-                      <div className="absolute -top-2 -right-2">
-                        <div className="bg-green-500 text-white text-xs font-bold px-2 py-1 rounded-full">
-                          Save {savings}%
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-3">
+                        <div
+                          className={`flex items-center justify-center w-10 h-10 rounded-xl ${
+                            plan.modelType === 'free'
+                              ? 'bg-blue-100 dark:bg-blue-900/40 text-blue-600 dark:text-blue-300'
+                              : plan.modelType === 'premium'
+                                ? 'bg-amber-100 dark:bg-amber-900/40 text-amber-600 dark:text-amber-300'
+                                : 'bg-purple-100 dark:bg-purple-900/40 text-purple-600 dark:text-purple-300'
+                          }`}
+                        >
+                          {getPlanIcon(plan.modelType)}
                         </div>
-                      </div>
-                    )}
 
-                    {/* Plan icon and type */}
-                    <div className={`flex items-center justify-center w-12 h-12 rounded-lg mb-4 ${
-                      color === 'blue' ? 'bg-blue-100 text-blue-600' :
-                      color === 'purple' ? 'bg-purple-100 text-purple-600' :
-                      color === 'gold' ? 'bg-yellow-100 text-yellow-600' :
-                      'bg-gray-100 text-gray-600'
-                    }`}>
-                      {getPlanIcon(plan.modelType)}
-                    </div>
-
-                    {/* Plan details */}
-                    <h3 className="text-xl font-bold text-neutral-900 dark:text-neutral-100 mb-2">
-                      {plan.displayName}
-                    </h3>
-                    
-                    <p className="text-neutral-600 dark:text-neutral-400 text-sm mb-4">
-                      {plan.description}
-                    </p>
-
-                    {/* Pricing with Psychology */}
-                    <div className="mb-6">
-                      {plan.priceINR === 0 ? (
-                        <div className="text-center">
-                          <div className="text-3xl font-bold text-green-600 mb-1">FREE</div>
-                          <div className="text-sm text-green-600">Perfect to Get Started</div>
-                        </div>
-                      ) : (
-                        <div className="text-center">
-                          <div className="flex items-center justify-center mb-2">
-                            {isPocketPack && (
-                              <span className="text-lg text-gray-500 line-through mr-2">₹99</span>
-                            )}
-                            <span className={`text-3xl font-bold ${
-                              isPocketPack 
-                                ? 'text-orange-600 dark:text-orange-400' 
-                                : 'text-neutral-900 dark:text-neutral-100'
-                            }`}>
-                              ₹{plan.priceINR}
-                            </span>
-                          </div>
-                          
-                          {/* Daily cost psychology */}
-                          <div className="text-sm text-gray-600 dark:text-gray-400 mb-1">
-                            Only ₹{(plan.priceINR / 30).toFixed(1)}/day
-                          </div>
-                          
-                          {/* Token value */}
-                          <div className="text-xs text-neutral-500">
-                            {formatTokens(plan.tokens)} tokens included
-                          </div>
-                          
-                          {/* Pocket Pack special messaging */}
-                          {isPocketPack && (
-                            <div className="mt-2 text-xs text-orange-600 font-medium animate-pulse">
-                              🍿 Less than a movie ticket!
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Social Proof */}
-                    {socialProof && (
-                      <div className="text-center mb-4">
-                        <div className="text-xs text-gray-600 dark:text-gray-400 bg-gray-100 dark:bg-gray-800 px-3 py-1 rounded-full inline-block">
-                          {socialProof}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Features */}
-                    <div className="space-y-2 mb-6">
-                      {plan.features.map((feature, index) => (
-                        <div key={index} className="flex items-start">
-                          <IconCheck className="w-4 h-4 text-green-500 mt-0.5 mr-2 flex-shrink-0" />
-                          <span className="text-sm text-neutral-600 dark:text-neutral-400">
-                            {feature}
+                        {isCurrent ? (
+                          <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300">
+                            Current Plan
                           </span>
-                        </div>
-                      ))}
+                        ) : isRecommended ? (
+                          <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-purple-600 text-white">
+                            Recommended
+                          </span>
+                        ) : null}
+                      </div>
+
+                      <h3 className="text-lg font-bold text-neutral-900 dark:text-neutral-100">
+                        {plan.displayName}
+                      </h3>
+                      <p className="text-xs text-neutral-600 dark:text-neutral-400 mt-1 mb-4 leading-relaxed">
+                        {plan.description}
+                      </p>
+
+                      {/* Price */}
+                      <div className="mb-4 pb-4 border-b border-neutral-200 dark:border-neutral-700/70">
+                        {plan.priceINR === 0 ? (
+                          <div>
+                            <div className="text-2xl font-bold text-emerald-600 dark:text-emerald-400">
+                              Free
+                            </div>
+                            <div className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
+                              {formatTokens(plan.tokens)} starter tokens
+                            </div>
+                          </div>
+                        ) : (
+                          <div>
+                            <div className="flex items-baseline gap-1">
+                              <span className="text-2xl font-bold text-neutral-900 dark:text-white tabular-nums">
+                                ₹{plan.priceINR}
+                              </span>
+                              <span className="text-xs text-neutral-500 dark:text-neutral-400">
+                                one-time pack
+                              </span>
+                            </div>
+                            <div className="text-xs font-medium text-purple-700 dark:text-purple-300 mt-1 tabular-nums">
+                              {formatTokens(plan.tokens)} tokens •{' '}
+                              {Math.round(plan.tokens / plan.priceINR).toLocaleString()} tok/₹
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Features */}
+                      <ul className="space-y-2 mb-5">
+                        {(Array.isArray(plan.features) ? plan.features : []).map((feature, idx) => (
+                          <li key={idx} className="flex items-start gap-2 text-xs text-neutral-600 dark:text-neutral-300">
+                            <IconCheck className="w-4 h-4 text-emerald-500 flex-shrink-0 mt-0.5" />
+                            <span>{feature}</span>
+                          </li>
+                        ))}
+                      </ul>
                     </div>
 
-                    {/* Purchase button with psychology */}
                     <button
+                      type="button"
                       onClick={() => handlePurchase(plan)}
-                      disabled={purchasing}
-                      className={`w-full py-4 px-4 rounded-xl font-bold text-lg transition-all duration-200 transform hover:scale-105 active:scale-95 shadow-lg hover:shadow-xl ${
-                        isPocketPack
-                          ? 'bg-gradient-to-r from-orange-500 to-red-500 hover:from-orange-600 hover:to-red-600 text-white animate-pulse'
-                          : isPopular
-                          ? 'bg-gradient-to-r from-purple-600 to-pink-600 hover:from-purple-700 hover:to-pink-700 text-white'
-                          : 'bg-gradient-to-r from-gray-800 to-gray-900 hover:from-gray-700 hover:to-gray-800 text-white dark:from-gray-100 dark:to-gray-200 dark:hover:from-gray-200 dark:hover:to-gray-300 dark:text-gray-900'
-                      } disabled:opacity-50 disabled:cursor-not-allowed disabled:transform-none`}
+                      disabled={anyPurchasing}
+                      className={`w-full py-2.5 px-4 rounded-xl font-semibold text-sm flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed ${BTN_INTERACTION} ${
+                        isRecommended
+                          ? 'bg-purple-600 hover:bg-purple-700 text-white shadow-sm'
+                          : 'bg-neutral-900 hover:bg-neutral-800 text-white dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200'
+                      }`}
                     >
-                      {purchasing ? (
-                        <div className="flex items-center justify-center">
-                          <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-current mr-2"></div>
-                          Processing...
-                        </div>
+                      {isThisPurchasing ? (
+                        <>
+                          <span className="animate-spin rounded-full h-4 w-4 border-2 border-current border-t-transparent" />
+                          <span>Processing...</span>
+                        </>
                       ) : plan.priceINR === 0 ? (
-                        <span className="flex items-center justify-center">
-                          🚀 Start Free Journey
-                        </span>
-                      ) : isPocketPack ? (
-                        <span className="flex items-center justify-center">
-                          🔥 Grab This Deal Now!
-                        </span>
+                        <span>{isCurrent ? 'Active Plan' : 'Activate Free Plan'}</span>
                       ) : (
-                        <span className="flex items-center justify-center">
-                          ⚡ Upgrade Now
-                        </span>
+                        <span>Get {formatTokens(plan.tokens)} Tokens</span>
                       )}
                     </button>
-
-                    {/* Urgency/Scarcity messaging */}
-                    {isPocketPack && (
-                      <div className="mt-3 text-center">
-                        <div className="text-xs text-orange-600 font-medium">
-                          ⏰ Limited time offer expires soon!
-                        </div>
-                        <div className="text-xs text-gray-500 mt-1">
-                          Join 2,847+ smart users who chose this
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Risk reversal for premium plans */}
-                    {plan.priceINR > 100 && (
-                      <div className="mt-3 text-center">
-                        <div className="text-xs text-gray-500">
-                          💰 30-day money-back guarantee
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Value indicator */}
-                    {plan.priceINR > 0 && (
-                      <div className="mt-3 text-center">
-                        <span className="text-xs text-neutral-500">
-                          {Math.round(plan.tokens / plan.priceINR).toLocaleString()} tokens per ₹
-                        </span>
-                      </div>
-                    )}
                   </div>
                 );
               })}
@@ -515,38 +426,13 @@ const PlansModal = ({ isOpen, onClose, onPlanSelect }) => {
           )}
         </div>
 
-        {/* Footer with trust signals and urgency */}
-        <div className="p-6 border-t border-neutral-200 dark:border-neutral-700 bg-gradient-to-r from-green-50 to-blue-50 dark:from-green-900/10 dark:to-blue-900/10">
-          <div className="text-center space-y-3">
-            {/* Trust signals */}
-            <div className="flex items-center justify-center space-x-6 text-sm text-gray-600 dark:text-gray-400">
-              <div className="flex items-center">
-                🔒 <span className="ml-1">Secure by Razorpay</span>
-              </div>
-              <div className="flex items-center">
-                ⚡ <span className="ml-1">Instant Activation</span>
-              </div>
-              <div className="flex items-center">
-                💰 <span className="ml-1">Money-back Guarantee</span>
-              </div>
-            </div>
-            
-            {/* Social proof counter */}
-            <div className="bg-white dark:bg-gray-800 rounded-lg p-3 inline-block">
-              <div className="text-lg font-bold text-green-600">🔥 2,847+ Happy Users</div>
-              <div className="text-xs text-gray-500">Upgraded in the last 30 days</div>
-            </div>
-            
-            {/* Final urgency push */}
-            <div className="text-center">
-              <p className="text-sm text-orange-600 font-medium animate-pulse">
-                ⏰ Special pricing ends in 24 hours! Don't miss out.
-              </p>
-              <p className="text-xs text-gray-500 mt-1">
-                All plans include email support • Premium plans include priority support
-              </p>
-            </div>
+        {/* Footer */}
+        <div className="px-5 py-3.5 sm:px-6 border-t border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900 flex flex-wrap items-center justify-between gap-2 text-xs text-neutral-500 dark:text-neutral-400 flex-shrink-0">
+          <div className="inline-flex items-center gap-1.5">
+            <IconLock className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+            <span>Secured by Razorpay Checkout with server-side signature verification</span>
           </div>
+          <span>Tokens never expire</span>
         </div>
       </div>
     </div>

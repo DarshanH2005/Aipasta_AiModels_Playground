@@ -1,25 +1,83 @@
-import React, { useState, useEffect } from 'react';
-import { IconCopy, IconCheck, IconRobot, IconCurrency, IconLoader, IconMaximize, IconMinimize, IconExternalLink, IconX } from '@tabler/icons-react';
-import { formatCurrency } from '../../../lib/wallet';
+import React, { useState, useEffect, useRef } from 'react';
+import {
+  IconCopy,
+  IconCheck,
+  IconRobot,
+  IconLoader2,
+  IconMaximize,
+  IconMinimize,
+  IconExternalLink,
+  IconX,
+  IconAlertCircle,
+  IconClock,
+  IconRefresh,
+} from '@tabler/icons-react';
 import MarkdownRenderer from '../../../shared/components/MarkdownRenderer';
+import {
+  getProviderInfo,
+  getProviderBadgeClass,
+  formatResponseCost,
+  formatResponseTime,
+} from './StreamingResponseCard';
 
-const ColumnResponseLayout = ({ responses, timestamp, attachments }) => {
+const INTERACTIVE_BTN =
+  'transition-[transform,background-color,color,opacity,box-shadow] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-neutral-900';
+
+const ColumnResponseLayout = ({
+  responses = [],
+  timestamp,
+  attachments = [],
+  onRetryModel,
+}) => {
   const [copiedStates, setCopiedStates] = useState({});
-  const [expandedCards, setExpandedCards] = useState(new Set([0, 1, 2])); // First 3 cards expanded by default
+  const [expandedCards, setExpandedCards] = useState(() => new Set([0, 1, 2]));
   const [popupContent, setPopupContent] = useState(null);
   const [showPopup, setShowPopup] = useState(false);
+  const copyTimersRef = useRef({});
 
-  // Reset expanded cards to first 3 when timestamp changes (new chat request)
+  // Reset expanded state and close any open popup when turn timestamp changes
   useEffect(() => {
     setExpandedCards(new Set([0, 1, 2]));
+    setShowPopup(false);
+    setPopupContent(null);
   }, [timestamp]);
 
-  const handleCopy = async (content, index) => {
+  useEffect(() => {
+    const timers = copyTimersRef.current;
+    return () => {
+      Object.values(timers).forEach((timerId) => clearTimeout(timerId));
+    };
+  }, []);
+
+  const closePopup = () => {
+    setShowPopup(false);
+    setPopupContent(null);
+  };
+
+  // Handle Escape key for expanded dialog
+  useEffect(() => {
+    if (!showPopup) return undefined;
+    const handleEscape = (event) => {
+      if (event.key === 'Escape') {
+        closePopup();
+      }
+    };
+    document.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('keydown', handleEscape);
+    };
+  }, [showPopup]);
+
+  const handleCopy = async (content, key) => {
+    if (!content) return;
     try {
       await navigator.clipboard.writeText(content);
-      setCopiedStates({ ...copiedStates, [index]: true });
-      setTimeout(() => {
-        setCopiedStates({ ...copiedStates, [index]: false });
+      setCopiedStates((prev) => ({ ...prev, [key]: true }));
+      if (copyTimersRef.current[key]) {
+        clearTimeout(copyTimersRef.current[key]);
+      }
+      copyTimersRef.current[key] = setTimeout(() => {
+        setCopiedStates((prev) => ({ ...prev, [key]: false }));
       }, 2000);
     } catch (error) {
       console.error('Failed to copy text:', error);
@@ -27,270 +85,322 @@ const ColumnResponseLayout = ({ responses, timestamp, attachments }) => {
   };
 
   const handleToggleExpand = (index) => {
-    setExpandedCards(prev => {
-      const newSet = new Set(prev);
-      if (newSet.has(index)) {
-        newSet.delete(index);
+    setExpandedCards((prev) => {
+      const next = new Set(prev);
+      if (next.has(index)) {
+        next.delete(index);
       } else {
-        newSet.add(index);
+        next.add(index);
       }
-      return newSet;
+      return next;
     });
   };
 
   const handlePopup = (response, index) => {
-    const { provider, modelName } = getProviderInfo(response?.model || '');
+    const { provider, modelName } = getProviderInfo(
+      response?.model,
+      response?.provider
+    );
     setPopupContent({
       response,
       index,
       provider,
-      modelName
+      modelName,
     });
     setShowPopup(true);
   };
 
-  const closePopup = () => {
-    setShowPopup(false);
-    setPopupContent(null);
-  };
+  if (!Array.isArray(responses) || responses.length === 0) return null;
 
-  // Handle escape key for popup
-  useEffect(() => {
-    const handleEscape = (event) => {
-      if (event.key === 'Escape' && showPopup) {
-        closePopup();
-      }
-    };
-
-    document.addEventListener('keydown', handleEscape);
-    return () => {
-      document.removeEventListener('keydown', handleEscape);
-    };
-  }, [showPopup]);
-
-  const getProviderInfo = (modelString) => {
-    const [provider, ...modelParts] = modelString.split('/');
-    const modelName = modelParts.join('/');
-    return { provider: provider || 'unknown', modelName: modelName || 'Unknown Model' };
-  };
-
-  const getProviderColor = (provider) => {
-    const colors = {
-      'openai': 'border-green-200 bg-green-50 text-green-800 dark:border-green-800 dark:bg-green-900/20 dark:text-green-300',
-      'anthropic': 'border-orange-200 bg-orange-50 text-orange-800 dark:border-orange-800 dark:bg-orange-900/20 dark:text-orange-300',
-      'google': 'border-blue-200 bg-blue-50 text-blue-800 dark:border-blue-800 dark:bg-blue-900/20 dark:text-blue-300',
-      'cohere': 'border-purple-200 bg-purple-50 text-purple-800 dark:border-purple-800 dark:bg-purple-900/20 dark:text-purple-300',
-      'meta': 'border-blue-200 bg-blue-50 text-blue-800 dark:border-blue-800 dark:bg-blue-900/20 dark:text-blue-300',
-      'mistral': 'border-red-200 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300',
-      'openrouter': 'border-indigo-200 bg-indigo-50 text-indigo-800 dark:border-indigo-800 dark:bg-indigo-900/20 dark:text-indigo-300',
-      'default': 'border-gray-200 bg-gray-50 text-gray-800 dark:border-gray-600 dark:bg-gray-800/50 dark:text-gray-300'
-    };
-    
-    const providerLower = provider.toLowerCase();
-    return colors[providerLower] || colors.default;
-  };
-
-  if (!responses || responses.length === 0) return null;
+  const isHorizontalTrack = responses.length > 3;
+  const gridClass =
+    responses.length === 1
+      ? 'grid grid-cols-1 gap-4'
+      : responses.length === 2
+      ? 'grid grid-cols-1 md:grid-cols-2 gap-4'
+      : 'grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4';
 
   const renderResponseCard = (response, index) => {
-    const { provider, modelName } = getProviderInfo(response?.model || '');
-    const isStreaming = !response?.isComplete && response?.content;
+    const { provider, modelName } = getProviderInfo(
+      response?.model,
+      response?.provider
+    );
+    const hasError = Boolean(response?.error);
+    const isStreaming = !response?.isComplete && !hasError;
     const isExpanded = expandedCards.has(index);
-    const isInFirstThree = index < 3;
+    const costLabel = formatResponseCost(response);
+    const timeLabel = formatResponseTime(response, timestamp);
+    const copyKey = response?.id || index;
 
     return (
-      <div
-        key={index}
-        className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl shadow-sm overflow-hidden transition-all duration-200 hover:shadow-md"
+      <article
+        key={response?.id || index}
+        className="flex flex-col h-full bg-white dark:bg-neutral-800/95 ring-1 ring-neutral-200 dark:ring-neutral-700 rounded-xl shadow-sm overflow-hidden transition-shadow duration-150 hover:shadow-md"
       >
         {/* Header */}
-        <div className="border-b border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/50 p-4">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center space-x-3">
-              <div className={`px-2 py-1 text-xs font-medium rounded-lg border ${getProviderColor(provider)}`}>
-                <div className="flex items-center space-x-1">
-                  <IconRobot 
-                    size={14} 
-                    className={isStreaming ? 'animate-pulse text-blue-500' : ''} 
-                  />
-                  <span className="font-semibold">{modelName}</span>
-                </div>
-              </div>
-
-              {isStreaming && (
-                <div className="flex items-center space-x-1 text-blue-600 dark:text-blue-400">
-                  <IconLoader size={12} className="animate-spin" />
-                  <span className="text-xs">Streaming</span>
-                </div>
-              )}
+        <div className="border-b border-neutral-200 dark:border-neutral-700/80 bg-neutral-50/90 dark:bg-neutral-900/50 px-3.5 py-3 space-y-2">
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              <span
+                className={`inline-flex items-center gap-1.5 px-2 py-1 text-xs font-semibold rounded-lg min-w-0 max-w-full ${getProviderBadgeClass(
+                  provider
+                )}`}
+                title={`${modelName} (${provider})`}
+              >
+                <IconRobot
+                  className={`w-3.5 h-3.5 flex-shrink-0 ${
+                    isStreaming ? 'animate-pulse text-purple-500' : ''
+                  }`}
+                />
+                <span className="truncate">{modelName}</span>
+              </span>
             </div>
 
-            <div className="flex items-center space-x-2">
-              {response?.cost && (
-                <div className="flex items-center space-x-1 text-xs text-gray-600 dark:text-gray-400 bg-white dark:bg-gray-800 px-2 py-1 rounded border">
-                  <IconCurrency size={12} />
-                  <span className="font-mono">${formatCurrency(response.cost)}</span>
-                </div>
+            <div className="flex items-center gap-1 flex-shrink-0">
+              {hasError && typeof onRetryModel === 'function' && (
+                <button
+                  type="button"
+                  onClick={() => onRetryModel(response, index)}
+                  aria-label={`Retry ${modelName}`}
+                  title="Retry"
+                  className={`p-1.5 rounded-lg text-neutral-500 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 hover:bg-neutral-200/60 dark:hover:bg-neutral-700 ${INTERACTIVE_BTN}`}
+                >
+                  <IconRefresh className="w-4 h-4" />
+                </button>
               )}
-              
+
               <button
+                type="button"
                 onClick={() => handlePopup(response, index)}
-                className="p-1 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 transition-colors"
-                title="Open in popup"
+                aria-label={`Expand ${modelName} response in modal`}
+                title="Open focused view"
+                className={`p-1.5 rounded-lg text-neutral-500 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 hover:bg-neutral-200/60 dark:hover:bg-neutral-700 ${INTERACTIVE_BTN}`}
               >
-                <IconExternalLink size={16} />
+                <IconExternalLink className="w-4 h-4" />
               </button>
 
               <button
+                type="button"
                 onClick={() => handleToggleExpand(index)}
-                className="p-1 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 transition-colors"
+                aria-label={isExpanded ? `Collapse ${modelName}` : `Expand ${modelName}`}
+                aria-expanded={isExpanded}
                 title={isExpanded ? 'Collapse' : 'Expand'}
+                className={`p-1.5 rounded-lg text-neutral-500 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 hover:bg-neutral-200/60 dark:hover:bg-neutral-700 ${INTERACTIVE_BTN}`}
               >
-                {isExpanded ? <IconMinimize size={16} /> : <IconMaximize size={16} />}
+                {isExpanded ? (
+                  <IconMinimize className="w-4 h-4" />
+                ) : (
+                  <IconMaximize className="w-4 h-4" />
+                )}
               </button>
 
               <button
-                onClick={() => handleCopy(response?.content || '', index)}
-                className="p-1 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 transition-colors"
+                type="button"
+                onClick={() => handleCopy(response?.content || '', copyKey)}
+                disabled={!response?.content}
+                aria-label={`Copy ${modelName} response`}
                 title="Copy response"
+                className={`p-1.5 rounded-lg text-neutral-500 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 hover:bg-neutral-200/60 dark:hover:bg-neutral-700 disabled:opacity-40 disabled:cursor-not-allowed ${INTERACTIVE_BTN}`}
               >
-                {copiedStates[index] ? (
-                  <IconCheck size={16} className="text-green-500" />
+                {copiedStates[copyKey] ? (
+                  <IconCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
                 ) : (
-                  <IconCopy size={16} />
+                  <IconCopy className="w-4 h-4" />
                 )}
               </button>
             </div>
           </div>
+
+          {/* Status + Cost / Time Meta Row */}
+          <div className="flex items-center justify-between gap-2 text-[11px] text-neutral-500 dark:text-neutral-400">
+            <div className="flex items-center gap-1.5 min-w-0">
+              {hasError ? (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-medium bg-red-50 dark:bg-red-900/30 text-red-700 dark:text-red-300">
+                  <IconAlertCircle className="w-3 h-3" />
+                  Error
+                </span>
+              ) : isStreaming ? (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-medium bg-blue-50 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300">
+                  <IconLoader2 className="w-3 h-3 animate-spin" />
+                  Streaming
+                </span>
+              ) : (
+                <span className="inline-flex items-center px-2 py-0.5 rounded-full font-medium bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300">
+                  Done
+                </span>
+              )}
+              <span className="truncate">{provider}</span>
+            </div>
+
+            <div className="flex items-center gap-1.5 flex-shrink-0">
+              {costLabel && (
+                <span className="font-mono font-medium px-1.5 py-0.5 rounded bg-white dark:bg-neutral-800 text-neutral-700 dark:text-neutral-300 ring-1 ring-neutral-200 dark:ring-neutral-700">
+                  {costLabel}
+                </span>
+              )}
+              {timeLabel && (
+                <span className="inline-flex items-center gap-1">
+                  <IconClock className="w-3 h-3" />
+                  {timeLabel}
+                </span>
+              )}
+            </div>
+          </div>
         </div>
 
-        {/* Content */}
-        <div className={`transition-all duration-300 ${isExpanded ? 'max-h-none' : 'max-h-96 overflow-hidden'}`}>
-          <div className="p-4">
-            {/* Attachments for first response */}
-            {index === 0 && attachments && attachments.length > 0 && (
-              <div className="mb-4">
-                <div className="text-xs font-medium text-gray-600 dark:text-gray-400 mb-2">Attachments:</div>
-                <div className="flex flex-wrap gap-2">
-                  {attachments.map((attachment, attachmentIndex) => (
-                    <div
-                      key={attachmentIndex}
-                      className="flex items-center space-x-1 bg-gray-100 dark:bg-gray-700 px-2 py-1 rounded text-xs"
-                    >
-                      <span>📎 {attachment.name}</span>
-                    </div>
-                  ))}
-                </div>
+        {/* Body */}
+        <div
+          className={`flex-1 flex flex-col ${
+            isExpanded ? '' : 'max-h-96 overflow-hidden'
+          }`}
+        >
+          <div className="p-4 flex-1">
+            {index === 0 && Array.isArray(attachments) && attachments.length > 0 && (
+              <div className="mb-3 flex flex-wrap gap-1.5">
+                {attachments.map((attachment, attachmentIndex) => (
+                  <span
+                    key={attachment?.id || attachmentIndex}
+                    className="inline-flex items-center px-2 py-1 rounded-md bg-neutral-100 dark:bg-neutral-700/70 text-xs text-neutral-700 dark:text-neutral-300"
+                  >
+                    {attachment?.name || `Attachment ${attachmentIndex + 1}`}
+                  </span>
+                ))}
               </div>
             )}
 
-            {/* Response content */}
-            {response?.error ? (
-              <div className="text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-900/20 p-3 rounded text-sm">
-                <p className="font-medium">Error:</p>
-                <p>{response.error}</p>
+            {hasError ? (
+              <div className="rounded-xl bg-red-50 dark:bg-red-900/20 ring-1 ring-red-200 dark:ring-red-800/50 p-3 text-sm text-red-700 dark:text-red-300">
+                <p className="font-semibold mb-1">Request failed</p>
+                <p className="whitespace-pre-wrap break-words">{response.error}</p>
               </div>
             ) : response?.content ? (
-              <MarkdownRenderer 
+              <MarkdownRenderer
                 content={response.content}
+                className="text-sm leading-relaxed"
                 enableSyntaxHighlighting={true}
                 enableGfm={true}
               />
             ) : (
-              <div className="flex items-center justify-center p-4 text-sm text-gray-500">
-                <IconLoader className="w-4 h-4 animate-spin mr-2" />
+              <div className="flex items-center justify-center py-8 text-sm text-neutral-500 dark:text-neutral-400">
+                <IconLoader2 className="w-4 h-4 animate-spin mr-2" />
                 Waiting for response...
               </div>
             )}
           </div>
 
-          {/* Show More button for collapsed content */}
           {!isExpanded && response?.content && (
-            <div className="border-t border-gray-200 dark:border-gray-700 p-3 bg-gradient-to-r from-blue-50 to-indigo-50 dark:from-blue-900/20 dark:to-indigo-900/20">
+            <div className="border-t border-neutral-200 dark:border-neutral-700/80 p-2.5 bg-neutral-50 dark:bg-neutral-900/40">
               <button
+                type="button"
                 onClick={() => handleToggleExpand(index)}
-                className="w-full flex items-center justify-center space-x-2 text-sm font-bold text-blue-700 dark:text-blue-300 hover:text-blue-900 dark:hover:text-blue-100 transition-all duration-200 py-3 px-4 rounded-lg bg-blue-100 dark:bg-blue-900/30 hover:bg-blue-200 dark:hover:bg-blue-900/50 border-2 border-blue-300 dark:border-blue-700 shadow-sm hover:shadow-md"
+                className={`w-full flex items-center justify-center gap-1.5 text-xs font-semibold text-purple-700 dark:text-purple-300 py-2 px-3 rounded-lg bg-purple-50 dark:bg-purple-900/30 hover:bg-purple-100 dark:hover:bg-purple-900/50 ${INTERACTIVE_BTN}`}
               >
-                <IconMaximize size={18} />
-                <span>Show More ({response.content.length} chars)</span>
+                <IconMaximize className="w-3.5 h-3.5" />
+                <span>Show full response ({response.content.length.toLocaleString()} chars)</span>
               </button>
             </div>
           )}
         </div>
-      </div>
+      </article>
     );
   };
 
   return (
     <>
-      <div className="overflow-x-auto scrollbar-custom pb-4 pl-2">
-        <div 
-          className="flex gap-4" 
-          style={{ 
-            width: responses.length > 3 
-              ? `calc(100% + ${(responses.length - 3) * 336}px)` // 320px + 16px gap for each extra model
-              : '100%' 
-          }}
-        >
-          {responses.map((response, index) => {
-            // Only first 3 models use flex-1 to fit screen width
-            // All others (4th, 5th, 6th, etc.) use fixed width for scrolling
-            const isInFirstThree = index < 3;
-            
-            return (
-              <div 
-                key={index} 
-                className={isInFirstThree ? 'flex-1 min-w-0' : 'w-80 flex-shrink-0'}
-              >
-                {renderResponseCard(response, index)}
-              </div>
-            );
-          })}
+      {isHorizontalTrack ? (
+        <div className="flex gap-4 overflow-x-auto scrollbar-custom pb-3 snap-x snap-mandatory">
+          {responses.map((response, index) => (
+            <div
+              key={response?.id || index}
+              className="min-w-[300px] sm:min-w-[340px] w-[300px] sm:w-[360px] flex-shrink-0 snap-start"
+            >
+              {renderResponseCard(response, index)}
+            </div>
+          ))}
         </div>
-      </div>
+      ) : (
+        <div className={gridClass}>
+          {responses.map((response, index) => renderResponseCard(response, index))}
+        </div>
+      )}
 
-      {/* Popup Modal */}
+      {/* Accessible Focused Response Modal */}
       {showPopup && popupContent && (
-        <div 
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-white/10 dark:bg-black/20 backdrop-blur-md"
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="column-popup-title"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm"
           onClick={closePopup}
         >
-          <div 
-            className="bg-white/90 dark:bg-gray-800/90 backdrop-blur-sm rounded-xl shadow-2xl border border-white/20 dark:border-gray-700/50 max-w-4xl w-full max-h-[80vh] overflow-hidden"
+          <div
+            className="bg-white dark:bg-neutral-900 rounded-2xl shadow-2xl ring-1 ring-neutral-200 dark:ring-neutral-700 max-w-4xl w-full max-h-[85vh] flex flex-col overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Modal Header */}
-            <div className="border-b border-gray-200/50 dark:border-gray-700/50 bg-gray-50/80 dark:bg-gray-900/50 backdrop-blur-sm p-4">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center space-x-3">
-                  <div className={`px-3 py-1.5 text-sm font-medium rounded-lg border ${getProviderColor(popupContent.provider)}`}>
-                    <div className="flex items-center space-x-2">
-                      <IconRobot size={16} />
-                      <span className="font-semibold">{popupContent.modelName}</span>
-                    </div>
-                  </div>
-                  {popupContent.response?.cost && (
-                    <div className="flex items-center space-x-1 text-sm text-gray-600 dark:text-gray-400 bg-white/80 dark:bg-gray-800/80 backdrop-blur-sm px-3 py-1 rounded border border-white/20 dark:border-gray-700/50">
-                      <IconCurrency size={14} />
-                      <span className="font-mono">${formatCurrency(popupContent.response.cost)}</span>
-                    </div>
-                  )}
-                </div>
-                <button
-                  onClick={closePopup}
-                  className="p-2 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 transition-colors"
-                  title="Close popup"
+            <div className="flex items-center justify-between gap-3 px-4 py-3.5 sm:px-6 border-b border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900/80 flex-shrink-0">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span
+                  id="column-popup-title"
+                  className={`inline-flex items-center gap-1.5 px-3 py-1 text-sm font-semibold rounded-lg min-w-0 ${getProviderBadgeClass(
+                    popupContent.provider
+                  )}`}
                 >
-                  <IconX size={20} />
+                  <IconRobot className="w-4 h-4 flex-shrink-0" />
+                  <span className="truncate">{popupContent.modelName}</span>
+                </span>
+                {formatResponseCost(popupContent.response) && (
+                  <span className="text-xs font-mono font-medium text-neutral-700 dark:text-neutral-300 bg-white dark:bg-neutral-800 px-2.5 py-1 rounded-md ring-1 ring-neutral-200 dark:ring-neutral-700 flex-shrink-0">
+                    {formatResponseCost(popupContent.response)}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5 flex-shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleCopy(
+                      popupContent.response?.content || '',
+                      `popup-${popupContent.index}`
+                    )
+                  }
+                  disabled={!popupContent.response?.content}
+                  aria-label="Copy response"
+                  className={`p-2 rounded-lg text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/70 dark:hover:bg-neutral-800 disabled:opacity-40 ${INTERACTIVE_BTN}`}
+                >
+                  {copiedStates[`popup-${popupContent.index}`] ? (
+                    <IconCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                  ) : (
+                    <IconCopy className="w-4 h-4" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={closePopup}
+                  aria-label="Close expanded view"
+                  className={`p-2 rounded-lg text-neutral-500 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 hover:bg-neutral-200/70 dark:hover:bg-neutral-800 ${INTERACTIVE_BTN}`}
+                >
+                  <IconX className="w-5 h-5" />
                 </button>
               </div>
             </div>
 
             {/* Modal Content */}
-            <div className="p-6 overflow-y-auto max-h-[calc(80vh-80px)] scrollbar-custom">
-              <div className="prose dark:prose-invert max-w-none">
-                <MarkdownRenderer content={popupContent.response?.content || 'No content available.'} />
-              </div>
+            <div className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-6 scrollbar-custom">
+              {popupContent.response?.error ? (
+                <div className="rounded-xl bg-red-50 dark:bg-red-900/20 ring-1 ring-red-200 dark:ring-red-800/50 p-4 text-sm text-red-700 dark:text-red-300">
+                  <p className="font-semibold mb-1">Error</p>
+                  <p>{popupContent.response.error}</p>
+                </div>
+              ) : (
+                <MarkdownRenderer
+                  content={popupContent.response?.content || 'No content available.'}
+                  className="text-sm sm:text-base leading-relaxed"
+                  enableSyntaxHighlighting={true}
+                  enableGfm={true}
+                />
+              )}
             </div>
           </div>
         </div>

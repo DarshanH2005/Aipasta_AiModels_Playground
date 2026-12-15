@@ -1,14 +1,24 @@
 const express = require('express');
+const crypto = require('crypto');
+const Razorpay = require('razorpay');
 const Plan = require('../models/Plan');
 const User = require('../models/User');
-const { AppError } = require('../middleware/errorHandler');
-const { authenticateToken } = require('../middleware/auth');
-const Razorpay = require('razorpay');
-const crypto = require('crypto');
 const WebhookEvent = require('../models/WebhookEvent');
+const { AppError } = require('../middleware/errorHandler');
+const { authenticateToken, requireAdmin } = require('../middleware/auth');
+
 const router = express.Router();
 
-// Helper: create razorpay instance
+const PLAN_TIER_RANK = {
+  free: 0,
+  hybrid: 1,
+  paid: 2,
+  premium: 3,
+  enterprise: 4
+};
+
+const VALID_MODEL_TYPES = ['free', 'paid', 'premium', 'enterprise', 'hybrid'];
+
 function getRazorpayInstance() {
   if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) return null;
   return new Razorpay({
@@ -17,20 +27,165 @@ function getRazorpayInstance() {
   });
 }
 
+function verifyHmacTimingSafe(payloadBufferOrString, signature, secret) {
+  if (!payloadBufferOrString || !signature || !secret || typeof signature !== 'string') {
+    return false;
+  }
+  const expectedHex = crypto
+    .createHmac('sha256', secret)
+    .update(payloadBufferOrString)
+    .digest('hex');
+
+  const expectedBuf = Buffer.from(expectedHex, 'utf8');
+  const providedBuf = Buffer.from(signature.trim(), 'utf8');
+
+  if (expectedBuf.length !== providedBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
+}
+
+function shouldUpgradeCurrentPlan(currentPlanDoc, nextPlanDoc) {
+  if (!nextPlanDoc) return false;
+  if (!currentPlanDoc) return true;
+  const currentRank = PLAN_TIER_RANK[currentPlanDoc.modelType] ?? 0;
+  const nextRank = PLAN_TIER_RANK[nextPlanDoc.modelType] ?? 0;
+  return nextRank >= currentRank;
+}
+
+function extractAllowedPlanFields(body = {}, isCreate = false) {
+  const allowed = {};
+
+  if (body.name !== undefined) {
+    if (typeof body.name !== 'string' || !body.name.trim()) {
+      throw new AppError('Plan name must be a non-empty string', 400);
+    }
+    allowed.name = body.name.trim();
+  } else if (isCreate) {
+    throw new AppError('Plan name is required', 400);
+  }
+
+  if (body.displayName !== undefined) {
+    if (typeof body.displayName !== 'string' || !body.displayName.trim()) {
+      throw new AppError('Display name must be a non-empty string', 400);
+    }
+    allowed.displayName = body.displayName.trim();
+  } else if (isCreate) {
+    throw new AppError('Display name is required', 400);
+  }
+
+  if (body.description !== undefined) {
+    if (typeof body.description !== 'string' || !body.description.trim()) {
+      throw new AppError('Description must be a non-empty string', 400);
+    }
+    allowed.description = body.description.trim();
+  } else if (isCreate) {
+    throw new AppError('Description is required', 400);
+  }
+
+  if (body.priceINR !== undefined) {
+    const price = Number(body.priceINR);
+    if (!Number.isFinite(price) || price < 0) {
+      throw new AppError('priceINR must be a non-negative number', 400);
+    }
+    allowed.priceINR = price;
+  } else if (isCreate) {
+    throw new AppError('priceINR is required', 400);
+  }
+
+  if (body.tokens !== undefined) {
+    const tokens = Number(body.tokens);
+    if (!Number.isInteger(tokens) || tokens < 0) {
+      throw new AppError('tokens must be a non-negative integer', 400);
+    }
+    allowed.tokens = tokens;
+  } else if (isCreate) {
+    throw new AppError('tokens is required', 400);
+  }
+
+  if (body.modelType !== undefined) {
+    if (!VALID_MODEL_TYPES.includes(body.modelType)) {
+      throw new AppError(`modelType must be one of: ${VALID_MODEL_TYPES.join(', ')}`, 400);
+    }
+    allowed.modelType = body.modelType;
+  } else if (isCreate) {
+    allowed.modelType = 'free';
+  }
+
+  if (body.features !== undefined) {
+    if (!Array.isArray(body.features) || body.features.some((f) => typeof f !== 'string')) {
+      throw new AppError('features must be an array of strings', 400);
+    }
+    allowed.features = body.features.map((f) => f.trim()).filter(Boolean);
+  }
+
+  if (body.isActive !== undefined) {
+    if (typeof body.isActive !== 'boolean') {
+      throw new AppError('isActive must be a boolean', 400);
+    }
+    allowed.isActive = body.isActive;
+  }
+
+  if (body.sortOrder !== undefined) {
+    const sortOrder = Number(body.sortOrder);
+    if (!Number.isFinite(sortOrder)) {
+      throw new AppError('sortOrder must be a number', 400);
+    }
+    allowed.sortOrder = sortOrder;
+  }
+
+  if (body.razorpayPlanId !== undefined) {
+    allowed.razorpayPlanId = body.razorpayPlanId ? String(body.razorpayPlanId).trim() : undefined;
+  }
+
+  if (body.limitations !== undefined) {
+    if (typeof body.limitations !== 'object' || body.limitations === null || Array.isArray(body.limitations)) {
+      throw new AppError('limitations must be an object', 400);
+    }
+    const lim = {};
+    if (body.limitations.maxRequestsPerHour !== undefined) {
+      lim.maxRequestsPerHour = Number(body.limitations.maxRequestsPerHour);
+    }
+    if (body.limitations.maxModelsPerRequest !== undefined) {
+      lim.maxModelsPerRequest = Number(body.limitations.maxModelsPerRequest);
+    }
+    if (body.limitations.allowedModelTypes !== undefined) {
+      if (
+        !Array.isArray(body.limitations.allowedModelTypes) ||
+        body.limitations.allowedModelTypes.some((t) => !VALID_MODEL_TYPES.includes(t))
+      ) {
+        throw new AppError('limitations.allowedModelTypes contains invalid model type', 400);
+      }
+      lim.allowedModelTypes = body.limitations.allowedModelTypes;
+    }
+    if (body.limitations.maxTokensPerMonth !== undefined) {
+      lim.maxTokensPerMonth = Number(body.limitations.maxTokensPerMonth);
+    }
+    if (body.limitations.maxPremiumRequests !== undefined) {
+      lim.maxPremiumRequests = body.limitations.maxPremiumRequests === null
+        ? null
+        : Number(body.limitations.maxPremiumRequests);
+    }
+    allowed.limitations = lim;
+  }
+
+  return allowed;
+}
+
 // @desc    Get all available plans
 // @route   GET /api/plans
 // @access  Public
 const getPlans = async (req, res, next) => {
   try {
     const { modelType } = req.query;
-    
-    let query = { isActive: true };
+
+    const query = { isActive: true };
     if (modelType) {
       query.modelType = modelType;
     }
-    
+
     const plans = await Plan.find(query).sort({ sortOrder: 1 });
-    
+
     res.status(200).json({
       status: 'success',
       results: plans.length,
@@ -47,11 +202,11 @@ const getPlans = async (req, res, next) => {
 const getPlan = async (req, res, next) => {
   try {
     const plan = await Plan.findById(req.params.id);
-    
+
     if (!plan) {
       return next(new AppError('Plan not found', 404));
     }
-    
+
     res.status(200).json({
       status: 'success',
       data: { plan }
@@ -61,60 +216,55 @@ const getPlan = async (req, res, next) => {
   }
 };
 
-// @desc    Purchase a plan (mock for now, will integrate Razorpay later)
+// @desc    Activate a free plan (paid plans must use Razorpay checkout)
 // @route   POST /api/plans/:id/purchase
 // @access  Private
 const purchasePlan = async (req, res, next) => {
   try {
     const { id } = req.params;
     const userId = req.user._id;
-    const { paymentMethod = 'mock' } = req.body;
-    
-    // Get the plan
+
     const plan = await Plan.findById(id);
     if (!plan || !plan.isActive) {
       return next(new AppError('Plan not found or inactive', 404));
     }
-    
-    // Get the user
-    const user = await User.findById(userId);
+
+    if (plan.priceINR > 0) {
+      return next(
+        new AppError(
+          'Paid plans cannot be purchased directly without payment. Please use Razorpay checkout (/create-order and /verify-payment).',
+          400
+        )
+      );
+    }
+
+    const user = await User.findById(userId).populate('currentPlan');
     if (!user) {
       return next(new AppError('User not found', 404));
     }
-    
-    // Mock payment processing (will integrate Razorpay later)
-    let paymentInfo = {
-      amount: plan.priceINR,
-      paymentId: `mock_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-      status: 'completed'
-    };
-    
-    // For free plans, no payment required
-    if (plan.priceINR === 0) {
-      paymentInfo = null;
+
+    let newBalance = user.tokens?.balance || 0;
+    if (plan.tokens > 0) {
+      newBalance = await user.addTokens(plan.tokens, plan._id, null, {
+        description: `Activated free plan: ${plan.displayName}`,
+        modelType: 'free'
+      });
     }
-    
-    // Add tokens to user account
-    const newBalance = await user.addTokens(plan.tokens, plan._id, paymentInfo);
-    
-    // Update plan statistics
+
     await Plan.findByIdAndUpdate(id, {
-      $inc: { 
-        totalPurchases: 1,
-        totalRevenue: plan.priceINR 
+      $inc: {
+        totalPurchases: 1
       }
     });
-    
-    // Update user's current plan if it's higher tier
-    if (!user.currentPlan || plan.modelType === 'premium' || 
-        (plan.modelType === 'paid' && user.currentPlan.modelType === 'free')) {
+
+    if (shouldUpgradeCurrentPlan(user.currentPlan, plan)) {
       user.currentPlan = plan._id;
       await user.save();
     }
-    
+
     res.status(200).json({
       status: 'success',
-      message: 'Plan purchased successfully',
+      message: 'Free plan activated successfully',
       data: {
         plan: {
           id: plan._id,
@@ -126,10 +276,9 @@ const purchasePlan = async (req, res, next) => {
           tokenBalance: newBalance,
           currentPlan: user.currentPlan
         },
-        payment: paymentInfo
+        payment: null
       }
     });
-    
   } catch (error) {
     next(error);
   }
@@ -148,7 +297,6 @@ const createOrder = async (req, res, next) => {
       return next(new AppError('Plan not found or inactive', 404));
     }
 
-    // Free plans don't require an order
     if (plan.priceINR === 0) {
       return res.status(200).json({
         status: 'success',
@@ -163,7 +311,6 @@ const createOrder = async (req, res, next) => {
     }
 
     const amountPaise = Math.round(plan.priceINR * 100);
-    // Razorpay limits receipt length (<= 40). Build a short receipt using plan id suffix and timestamp
     const receiptBase = `o_${String(plan._id).slice(-8)}_${Date.now().toString().slice(-6)}`;
     const receipt = receiptBase.length > 40 ? receiptBase.slice(0, 40) : receiptBase;
     const options = {
@@ -195,50 +342,59 @@ const createOrder = async (req, res, next) => {
 // @desc    Razorpay webhook receiver (verifies signature and credits tokens)
 // @route   POST /api/plans/webhook
 // @access  Public (Razorpay will POST here)
-const plansWebhook = async (req, res, next) => {
+const plansWebhook = async (req, res) => {
   try {
-    const secret = process.env.RAZORPAY_WEBHOOK_SECRET || process.env.RAZORPAY_KEY_SECRET;
+    const secret = process.env.RAZORPAY_WEBHOOK_SECRET ||
+      (process.env.NODE_ENV !== 'production' ? process.env.RAZORPAY_KEY_SECRET : null);
+
     if (!secret) {
-      console.error('Webhook: no secret configured');
-      return res.status(400).send('Webhook secret not configured');
+      console.error('Webhook: RAZORPAY_WEBHOOK_SECRET is not configured');
+      return res.status(500).send('Webhook secret not configured');
     }
 
     const signature = req.headers['x-razorpay-signature'];
-    const body = req.body; // express.raw should provide a Buffer here
+    const rawBody = req.rawBody || (Buffer.isBuffer(req.body) || typeof req.body === 'string' ? req.body : null);
 
-    if (!body) {
+    if (!rawBody) {
       console.error('Webhook: missing raw body');
-      return res.status(400).send('Missing body');
+      return res.status(400).send('Missing raw body');
     }
 
-    const bodyString = (Buffer.isBuffer(body) ? body.toString('utf8') : typeof body === 'string' ? body : JSON.stringify(body));
-    const expected = crypto.createHmac('sha256', secret).update(bodyString).digest('hex');
+    const bodyBuffer = Buffer.isBuffer(rawBody) ? rawBody : Buffer.from(rawBody, 'utf8');
 
-    if (!signature || expected !== signature) {
-      console.warn('Webhook: invalid signature', { got: signature, expected });
+    if (!verifyHmacTimingSafe(bodyBuffer, signature, secret)) {
+      console.warn('Webhook: invalid signature');
       return res.status(400).send('Invalid signature');
     }
 
     let payload;
     try {
-      payload = JSON.parse(bodyString);
+      payload = JSON.parse(bodyBuffer.toString('utf8'));
     } catch (e) {
-      console.error('Webhook: failed to parse JSON body', e);
+      console.error('Webhook: failed to parse JSON body');
       return res.status(400).send('Invalid JSON');
     }
 
     const event = payload.event;
-
-    // Extract a meaningful eventId (prefer payment id, then order id, then payload id)
     const paymentEntity = payload?.payload?.payment?.entity;
     const orderEntity = payload?.payload?.order?.entity;
-    const eventId = (paymentEntity && paymentEntity.id) || (orderEntity && orderEntity.id) || payload.id || null;
+    const refundEntity = payload?.payload?.refund?.entity;
+    const entityId = paymentEntity?.id || orderEntity?.id || refundEntity?.id;
+    const eventId =
+      req.headers['x-razorpay-event-id'] ||
+      payload.id ||
+      (entityId ? `${event}_${entityId}` : crypto.createHash('sha256').update(bodyBuffer).digest('hex'));
 
-    // Persist the event for audit (ensure we include paymentId/orderId when available)
     try {
-      const upsertData = { provider: 'razorpay', eventType: event, eventId, payload };
-      if (paymentEntity && paymentEntity.id) upsertData.paymentId = paymentEntity.id;
-      if (orderEntity && orderEntity.id) upsertData.orderId = orderEntity.id;
+      const upsertData = {
+        provider: 'razorpay',
+        eventType: event,
+        eventId,
+        signatureVerified: true,
+        payload
+      };
+      if (paymentEntity?.id) upsertData.paymentId = paymentEntity.id;
+      if (orderEntity?.id) upsertData.orderId = orderEntity.id;
 
       await WebhookEvent.findOneAndUpdate(
         { provider: 'razorpay', eventId },
@@ -246,35 +402,51 @@ const plansWebhook = async (req, res, next) => {
         { upsert: true, new: true }
       );
     } catch (e) {
-      console.warn('Webhook: failed to persist initial event', e);
+      console.warn('Webhook: failed to persist initial event:', e.message);
     }
 
-    // Only handle payment-related events here
-    if (event === 'payment.captured' || event === 'payment.authorized' || event === 'payment.failed') {
+    if (event === 'payment.failed') {
+      if (paymentEntity?.id) {
+        await WebhookEvent.findOneAndUpdate(
+          { provider: 'razorpay', eventId },
+          {
+            $set: {
+              paymentId: paymentEntity.id,
+              signatureVerified: true,
+              processed: true,
+              processedAt: new Date(),
+              result: { status: 'failed', reason: paymentEntity.error_description || 'Payment failed' }
+            }
+          }
+        );
+      }
+      return res.status(200).json({ status: 'acknowledged' });
+    }
+
+    if (event === 'payment.captured' || event === 'payment.authorized') {
       const payment = paymentEntity;
       if (!payment || !payment.id) {
-        console.error('Webhook: payment entity missing or malformed', { payload });
         return res.status(400).send('Payment entity missing');
       }
 
-      // Idempotency: check processed by paymentId or eventId
-      const existing = await WebhookEvent.findOne({ $or: [{ paymentId: payment.id }, { eventId }] });
-      if (existing && existing.processed) {
-        console.info('Webhook: already processed', { paymentId: payment.id, eventId });
+      const existing = await WebhookEvent.findOne({
+        $or: [{ paymentId: payment.id, processed: true }, { provider: 'razorpay', eventId, processed: true }]
+      });
+      if (existing) {
         return res.status(200).send('Already processed');
       }
 
       const orderId = payment.order_id;
       if (!orderId) {
-        // Can't proceed if we don't know order id
-        console.warn('Webhook: payment has no order_id', { payment });
-        await WebhookEvent.findOneAndUpdate({ eventId }, { $inc: { attempts: 1 }, $set: { paymentId: payment.id } });
+        await WebhookEvent.findOneAndUpdate(
+          { provider: 'razorpay', eventId },
+          { $inc: { attempts: 1 }, $set: { paymentId: payment.id, errorMessage: 'Order id missing on payment' } }
+        );
         return res.status(400).send('Order id missing on payment');
       }
 
       const razorpay = getRazorpayInstance();
       if (!razorpay) {
-        console.error('Webhook: razorpay instance not configured');
         return res.status(500).send('Razorpay not configured');
       }
 
@@ -282,8 +454,10 @@ const plansWebhook = async (req, res, next) => {
       try {
         order = await razorpay.orders.fetch(orderId);
       } catch (e) {
-        console.error('Webhook: failed to fetch order from Razorpay', e, { orderId });
-        await WebhookEvent.findOneAndUpdate({ eventId }, { $inc: { attempts: 1 }, $set: { paymentId: payment.id } });
+        await WebhookEvent.findOneAndUpdate(
+          { provider: 'razorpay', eventId },
+          { $inc: { attempts: 1 }, $set: { paymentId: payment.id, errorMessage: e.message } }
+        );
         return res.status(500).send('Failed to fetch order');
       }
 
@@ -291,55 +465,85 @@ const plansWebhook = async (req, res, next) => {
       const userId = order?.notes?.userId;
 
       if (!planId || !userId) {
-        console.warn('Webhook: order missing planId/userId in notes', { order });
-        await WebhookEvent.findOneAndUpdate({ eventId }, { $inc: { attempts: 1 }, $set: { paymentId: payment.id } });
+        await WebhookEvent.findOneAndUpdate(
+          { provider: 'razorpay', eventId },
+          { $inc: { attempts: 1 }, $set: { paymentId: payment.id, errorMessage: 'Order missing metadata' } }
+        );
         return res.status(400).send('Order missing metadata');
       }
 
-      const plan = await Plan.findById(planId);
-      const user = await User.findById(userId);
+      const [plan, user] = await Promise.all([
+        Plan.findById(planId),
+        User.findById(userId).populate('currentPlan')
+      ]);
+
       if (!plan || !user) {
-        console.warn('Webhook: plan or user not found', { planId, userId });
-        await WebhookEvent.findOneAndUpdate({ eventId }, { $inc: { attempts: 1 }, $set: { paymentId: payment.id } });
+        await WebhookEvent.findOneAndUpdate(
+          { provider: 'razorpay', eventId },
+          { $inc: { attempts: 1 }, $set: { paymentId: payment.id, errorMessage: 'Plan or user not found' } }
+        );
         return res.status(404).send('Plan or user not found');
       }
 
-      // If user's planHistory includes this paymentId, mark event processed and return
-      const already = user.planHistory && user.planHistory.some(p => p.paymentId === payment.id);
+      const already = user.planHistory && user.planHistory.some((p) => p.paymentId === payment.id);
       if (already) {
-        await WebhookEvent.findOneAndUpdate({ $or: [{ eventId }, { paymentId: payment.id }] }, { $set: { paymentId: payment.id, signatureVerified: true, processed: true, processedAt: new Date() } });
+        await WebhookEvent.findOneAndUpdate(
+          { provider: 'razorpay', eventId },
+          {
+            $set: {
+              paymentId: payment.id,
+              orderId,
+              signatureVerified: true,
+              processed: true,
+              processedAt: new Date()
+            }
+          }
+        );
         return res.status(200).send('Already processed');
       }
 
-      // Credit tokens
       const paymentInfo = { amount: payment.amount / 100, paymentId: payment.id, status: payment.status };
       try {
         await user.addTokens(plan.tokens, plan._id, paymentInfo);
       } catch (e) {
-        console.error('Webhook: failed to add tokens to user', e, { userId, planId, payment });
-        await WebhookEvent.findOneAndUpdate({ eventId }, { $inc: { attempts: 1 }, $set: { paymentId: payment.id } });
+        await WebhookEvent.findOneAndUpdate(
+          { provider: 'razorpay', eventId },
+          { $inc: { attempts: 1 }, $set: { paymentId: payment.id, errorMessage: e.message } }
+        );
         return res.status(500).send('Failed to credit user');
       }
 
-      // Update plan stats & user currentPlan
-      await Plan.findByIdAndUpdate(plan._id, { $inc: { totalPurchases: 1, totalRevenue: plan.priceINR } });
-      if (!user.currentPlan || plan.modelType === 'premium' || (plan.modelType === 'paid' && user.currentPlan.modelType === 'free')) {
+      await Plan.findByIdAndUpdate(plan._id, {
+        $inc: { totalPurchases: 1, totalRevenue: plan.priceINR }
+      });
+
+      if (shouldUpgradeCurrentPlan(user.currentPlan, plan)) {
         user.currentPlan = plan._id;
         await user.save();
       }
 
-      // Mark webhook event processed
-      await WebhookEvent.findOneAndUpdate({ $or: [{ eventId }, { paymentId: payment.id }] }, { $set: { paymentId: payment.id, signatureVerified: true, processed: true, processedAt: new Date() } }, { upsert: true });
+      await WebhookEvent.findOneAndUpdate(
+        { provider: 'razorpay', eventId },
+        {
+          $set: {
+            paymentId: payment.id,
+            orderId,
+            signatureVerified: true,
+            processed: true,
+            processedAt: new Date(),
+            result: { status: 'success', tokensAdded: plan.tokens }
+          }
+        },
+        { upsert: true }
+      );
 
       return res.status(200).json({ status: 'ok' });
     }
 
-    // Ignore other events
-    res.status(200).json({ status: 'ignored' });
+    return res.status(200).json({ status: 'ignored' });
   } catch (error) {
-    // If body wasn't raw or parsing failed, return 500 but log stack
-    console.error('Webhook error', error && error.stack ? error.stack : error);
-    res.status(500).send('Webhook handling error');
+    console.error('Webhook error:', error.message);
+    return res.status(500).send('Webhook handling error');
   }
 };
 
@@ -348,68 +552,43 @@ const plansWebhook = async (req, res, next) => {
 // @access  Private
 const verifyPayment = async (req, res, next) => {
   try {
-    console.log('🔍 Verify Payment Request:', {
-      planId: req.params.id,
-      userId: req.user?._id,
-      body: req.body,
-      headers: {
-        'content-type': req.headers['content-type'],
-        'authorization': req.headers.authorization ? 'Bearer [REDACTED]' : 'Missing'
-      }
-    });
-
-    const { id } = req.params; // plan id
+    const { id } = req.params;
     const userId = req.user._id;
     const { razorpay_payment_id, razorpay_order_id, razorpay_signature } = req.body;
 
     if (!razorpay_payment_id || !razorpay_order_id || !razorpay_signature) {
-      console.error('❌ Missing payment parameters:', { razorpay_payment_id, razorpay_order_id, razorpay_signature });
       return next(new AppError('Missing payment verification parameters', 400));
     }
 
     const secret = process.env.RAZORPAY_KEY_SECRET;
     if (!secret) return next(new AppError('Razorpay not configured', 500));
 
-    // Verify signature
-    const hmac = crypto.createHmac('sha256', secret);
-    hmac.update(`${razorpay_order_id}|${razorpay_payment_id}`);
-    const expectedSignature = hmac.digest('hex');
-
-    if (expectedSignature !== razorpay_signature) {
-      console.error('❌ Signature mismatch:', {
-        expected: expectedSignature,
-        received: razorpay_signature,
-        orderId: razorpay_order_id,
-        paymentId: razorpay_payment_id
-      });
+    if (!verifyHmacTimingSafe(`${razorpay_order_id}|${razorpay_payment_id}`, razorpay_signature, secret)) {
       return next(new AppError('Invalid payment signature', 400));
     }
-
-    console.log('✅ Payment signature verified successfully');
 
     const razorpay = getRazorpayInstance();
     if (!razorpay) return next(new AppError('Razorpay not configured', 500));
 
-    // Fetch payment to confirm status and amount
     let payment;
     try {
       payment = await razorpay.payments.fetch(razorpay_payment_id);
     } catch (error) {
-      console.error('Failed to fetch payment from Razorpay:', error);
       return next(new AppError(`Failed to verify payment with Razorpay: ${error.message}`, 500));
     }
 
     if (!payment || (payment.status !== 'captured' && payment.status !== 'authorized')) {
-      console.warn('Payment not in valid state:', { paymentId: razorpay_payment_id, status: payment?.status });
       return next(new AppError(`Payment not captured (Status: ${payment?.status})`, 400));
     }
 
-    // Fetch order to retrieve notes (planId, userId)
+    if (payment.order_id && payment.order_id !== razorpay_order_id) {
+      return next(new AppError('Payment does not belong to the specified order', 400));
+    }
+
     let order;
     try {
       order = await razorpay.orders.fetch(razorpay_order_id);
     } catch (error) {
-      console.error('Failed to fetch order from Razorpay:', error);
       return next(new AppError(`Failed to verify order with Razorpay: ${error.message}`, 500));
     }
 
@@ -417,21 +596,23 @@ const verifyPayment = async (req, res, next) => {
     const orderUserId = order.notes && order.notes.userId;
 
     if (!planId || !orderUserId || String(orderUserId) !== String(userId) || String(planId) !== String(id)) {
-      console.warn('Order metadata mismatch:', { 
-        planId, orderUserId, expectedUserId: userId, expectedPlanId: id,
-        orderNotes: order.notes 
-      });
       return next(new AppError('Order metadata mismatch', 400));
     }
 
-    const plan = await Plan.findById(planId);
-    const user = await User.findById(userId);
+    const [plan, user] = await Promise.all([
+      Plan.findById(planId),
+      User.findById(userId).populate('currentPlan')
+    ]);
+
     if (!plan || !user) return next(new AppError('Plan or user not found', 404));
 
-    // Prevent double-crediting using WebhookEvent
-    const existingEvent = await WebhookEvent.findOne({ paymentId: payment.id });
-    if (existingEvent && existingEvent.processed) {
-      // Return user snapshot
+    const expectedPaise = Math.round(plan.priceINR * 100);
+    if (typeof payment.amount === 'number' && payment.amount < expectedPaise) {
+      return next(new AppError('Payment amount is less than the plan price', 400));
+    }
+
+    const existingEvent = await WebhookEvent.findOne({ paymentId: payment.id, processed: true });
+    if (existingEvent) {
       const snapshot = {
         tokens: {
           balance: user.tokens.balance,
@@ -441,90 +622,68 @@ const verifyPayment = async (req, res, next) => {
         },
         currentPlan: user.currentPlan
       };
-      return res.status(200).json({ status: 'success', message: 'Already processed', data: { plan: { id: plan._id, name: plan.displayName, tokens: plan.tokens, price: plan.priceINR }, user: snapshot } });
+      return res.status(200).json({
+        status: 'success',
+        message: 'Already processed',
+        data: {
+          plan: { id: plan._id, name: plan.displayName, tokens: plan.tokens, price: plan.priceINR },
+          user: snapshot
+        }
+      });
     }
 
-    // Create event record if it doesn't exist (handle duplicates gracefully)
-    let webhookEvent;
+    let webhookEvent = null;
     try {
-      // First try to find existing event
-      webhookEvent = await WebhookEvent.findOne({ 
-        $or: [
-          { paymentId: payment.id },
-          { provider: 'razorpay', eventId: payment.id }
-        ]
-      });
-      
-      if (!webhookEvent) {
-        // Create new event record
-        webhookEvent = new WebhookEvent({
-          provider: 'razorpay',
-          eventType: 'payment.verify',
-          eventId: payment.id,
-          paymentId: payment.id,
-          orderId: razorpay_order_id,
-          payload: payment,
-          signatureVerified: true
-        });
-        await webhookEvent.save();
-        console.log('✅ New WebhookEvent created successfully');
-      } else {
-        console.log('✅ WebhookEvent already exists, proceeding with verification');
-      }
+      webhookEvent = await WebhookEvent.findOneAndUpdate(
+        { provider: 'razorpay', eventId: `verify_${payment.id}` },
+        {
+          $setOnInsert: {
+            provider: 'razorpay',
+            eventType: 'payment.verify',
+            eventId: `verify_${payment.id}`,
+            paymentId: payment.id,
+            orderId: razorpay_order_id,
+            payload: payment,
+            signatureVerified: true
+          }
+        },
+        { upsert: true, new: true }
+      );
     } catch (webhookError) {
-      // Handle duplicate key errors gracefully
       if (webhookError.code === 11000) {
-        console.log('⚠️ WebhookEvent already exists (duplicate key), continuing...');
         webhookEvent = await WebhookEvent.findOne({ paymentId: payment.id });
-      } else {
-        console.log('⚠️ WebhookEvent creation failed:', webhookError.message);
       }
-      // Continue processing - webhook event creation failure shouldn't block payment verification
     }
 
     const paymentInfo = { amount: payment.amount / 100, paymentId: payment.id, status: payment.status };
-    
+
     try {
       await user.addTokens(plan.tokens, plan._id, paymentInfo);
-      console.log('✅ Tokens added to user successfully');
     } catch (tokenError) {
-      console.error('❌ Failed to add tokens to user:', tokenError.message);
       return next(new AppError(`Failed to credit tokens: ${tokenError.message}`, 500));
     }
 
     try {
-      await Plan.findByIdAndUpdate(plan._id, { $inc: { totalPurchases: 1, totalRevenue: plan.priceINR } });
-      console.log('✅ Plan statistics updated successfully');
+      await Plan.findByIdAndUpdate(plan._id, {
+        $inc: { totalPurchases: 1, totalRevenue: plan.priceINR }
+      });
     } catch (planError) {
-      console.log('⚠️ Failed to update plan statistics:', planError.message);
-      // This is not critical for user experience, continue
+      console.warn('Failed to update plan statistics:', planError.message);
     }
 
-    // Update user's current plan if applicable
-    if (!user.currentPlan || plan.modelType === 'premium' || (plan.modelType === 'paid' && user.currentPlan.modelType === 'free')) {
+    if (shouldUpgradeCurrentPlan(user.currentPlan, plan)) {
       user.currentPlan = plan._id;
       await user.save();
     }
 
-    // Mark event processed
     try {
       if (webhookEvent) {
-        await WebhookEvent.findOneAndUpdate(
-          { _id: webhookEvent._id }, 
-          { $set: { processed: true, processedAt: new Date() } }
-        );
-        console.log('✅ WebhookEvent marked as processed');
-      } else {
-        // Try to find and update by paymentId as fallback
-        await WebhookEvent.findOneAndUpdate(
-          { paymentId: payment.id }, 
-          { $set: { processed: true, processedAt: new Date() } }
-        );
-        console.log('✅ WebhookEvent marked as processed (fallback)');
+        await WebhookEvent.findByIdAndUpdate(webhookEvent._id, {
+          $set: { processed: true, processedAt: new Date(), result: { status: 'success', tokensAdded: plan.tokens } }
+        });
       }
     } catch (webhookError) {
-      console.log('⚠️ Failed to mark WebhookEvent as processed:', webhookError.message);
-      // This is not critical for payment processing, continue
+      console.warn('Failed to mark WebhookEvent as processed:', webhookError.message);
     }
 
     const snapshot = {
@@ -537,7 +696,6 @@ const verifyPayment = async (req, res, next) => {
       currentPlan: user.currentPlan
     };
 
-    console.log('✅ Payment verification completed successfully');
     res.status(200).json({
       status: 'success',
       message: 'Payment verified and tokens credited',
@@ -557,16 +715,7 @@ const verifyPayment = async (req, res, next) => {
         }
       }
     });
-
   } catch (error) {
-    console.error('❌ Payment verification error:', {
-      message: error.message,
-      stack: error.stack,
-      planId: req.params.id,
-      userId: req.user?._id,
-      body: req.body
-    });
-    // Ensure we return an AppError so the message is visible in production
     if (error instanceof AppError) {
       return next(error);
     }
@@ -582,11 +731,11 @@ const getMyAccount = async (req, res, next) => {
     const user = await User.findById(req.user._id)
       .populate('currentPlan')
       .populate('planHistory.planId');
-    
+
     if (!user) {
       return next(new AppError('User not found', 404));
     }
-    
+
     res.status(200).json({
       status: 'success',
       data: {
@@ -597,37 +746,30 @@ const getMyAccount = async (req, res, next) => {
           totalUsed: user.tokens.totalUsed
         },
         currentPlan: user.currentPlan,
-        planHistory: user.planHistory.slice(-10), // Last 10 purchases
+        planHistory: user.planHistory.slice(-10),
         usage: {
           totalRequests: user.usage.totalRequests,
           tokensUsed: user.stats.tokensUsed
         }
       }
     });
-    
   } catch (error) {
     next(error);
   }
 };
 
-// Admin routes
 // @desc    Create new plan (admin only)
 // @route   POST /api/plans
 // @access  Private (Admin)
 const createPlan = async (req, res, next) => {
   try {
-    // Check if user is admin
-    if (req.user.role !== 'admin') {
-      return next(new AppError('Access denied. Admin only.', 403));
-    }
-    
-    const plan = await Plan.create(req.body);
-    
+    const planPayload = extractAllowedPlanFields(req.body, true);
+    const plan = await Plan.create(planPayload);
+
     res.status(201).json({
       status: 'success',
       data: { plan }
     });
-    
   } catch (error) {
     if (error.code === 11000) {
       return next(new AppError('Plan with this name already exists', 400));
@@ -641,25 +783,25 @@ const createPlan = async (req, res, next) => {
 // @access  Private (Admin)
 const updatePlan = async (req, res, next) => {
   try {
-    // Check if user is admin
-    if (req.user.role !== 'admin') {
-      return next(new AppError('Access denied. Admin only.', 403));
+    const updatePayload = extractAllowedPlanFields(req.body, false);
+    if (Object.keys(updatePayload).length === 0) {
+      return next(new AppError('No valid fields provided for update', 400));
     }
-    
-    const plan = await Plan.findByIdAndUpdate(req.params.id, req.body, {
-      new: true,
-      runValidators: true
-    });
-    
+
+    const plan = await Plan.findByIdAndUpdate(
+      req.params.id,
+      { $set: updatePayload },
+      { new: true, runValidators: true }
+    );
+
     if (!plan) {
       return next(new AppError('Plan not found', 404));
     }
-    
+
     res.status(200).json({
       status: 'success',
       data: { plan }
     });
-    
   } catch (error) {
     next(error);
   }
@@ -668,13 +810,7 @@ const updatePlan = async (req, res, next) => {
 // Routes
 router.get('/', getPlans);
 router.get('/my-account', authenticateToken, getMyAccount);
-router.get('/:id', getPlan);
-router.post('/:id/purchase', authenticateToken, purchasePlan);
-router.post('/:id/create-order', authenticateToken, createOrder);
-router.post('/:id/verify-payment', authenticateToken, verifyPayment);
-// Razorpay will POST here. Use raw body parsing for signature verification in server.js mounting, but express allows per-route raw parser as well
 router.post('/webhook', express.raw({ type: 'application/json' }), plansWebhook);
-// Development helper: seed a single plan if none exist. Only available in non-production.
 router.post('/dev-seed', async (req, res, next) => {
   try {
     if (process.env.NODE_ENV === 'production') return next(new AppError('Not allowed', 403));
@@ -691,7 +827,7 @@ router.post('/dev-seed', async (req, res, next) => {
       features: ['Dev test tokens'],
       isActive: true,
       sortOrder: 99,
-      limitations: { maxRequestsPerHour: 100, maxModelsPerRequest: 2, allowedModelTypes: ['free','paid'] }
+      limitations: { maxRequestsPerHour: 100, maxModelsPerRequest: 2, allowedModelTypes: ['free', 'paid'] }
     });
 
     res.status(201).json({ status: 'success', data: { plan } });
@@ -699,9 +835,17 @@ router.post('/dev-seed', async (req, res, next) => {
     next(err);
   }
 });
+router.get('/:id', getPlan);
+router.post('/:id/purchase', authenticateToken, purchasePlan);
+router.post('/:id/create-order', authenticateToken, createOrder);
+router.post('/:id/verify-payment', authenticateToken, verifyPayment);
+router.post('/', authenticateToken, requireAdmin, createPlan);
+router.put('/:id', authenticateToken, requireAdmin, updatePlan);
 
-// Admin routes
-router.post('/', authenticateToken, createPlan);
-router.put('/:id', authenticateToken, updatePlan);
+router.helpers = {
+  verifyHmacTimingSafe,
+  shouldUpgradeCurrentPlan,
+  extractAllowedPlanFields
+};
 
 module.exports = router;

@@ -1,300 +1,328 @@
-import { useState, useCallback, useMemo } from 'react';
+import { useState, useCallback, useMemo, useRef } from 'react';
+import { streamChatMessage } from '../lib/api-client';
 
 /**
- * Hook to manage streaming responses from multiple AI models
- * Handles incremental updates, prevents page freezing, and optimizes performance
+ * Hook to manage streaming responses from multiple AI models.
+ * Uses a single immutable Map state so active/completed/error transitions are atomic.
  */
 export const useStreamingResponses = () => {
-  const [activeResponses, setActiveResponses] = useState(new Map());
-  const [completedResponses, setCompletedResponses] = useState(new Map());
-  const [loadingStates, setLoadingStates] = useState(new Map());
+  const [responsesMap, setResponsesMap] = useState(() => new Map());
+  const abortControllersRef = useRef(new Map());
 
-  // Add a new streaming response
-  const initializeResponse = useCallback((responseId, modelInfo) => {
-    setActiveResponses(prev => new Map(prev.set(responseId, {
-      id: responseId,
-      model: modelInfo.model,
-      provider: modelInfo.provider,
-      content: '',
-      cost: modelInfo.cost,
-      error: null,
-      isComplete: false,
-      timestamp: new Date().toISOString(),
-      chunks: []
-    })));
-    
-    setLoadingStates(prev => new Map(prev.set(responseId, true)));
+  const registerAbortController = useCallback((responseId, controller) => {
+    if (!responseId || !controller) return;
+    abortControllersRef.current.set(responseId, controller);
   }, []);
 
-  // Update response content incrementally
-  const updateResponse = useCallback((responseId, chunk, isComplete = false) => {
-    setActiveResponses(prev => {
-      const current = prev.get(responseId);
-      if (!current) return prev;
-      
-      const updated = {
-        ...current,
-        content: current.content + chunk,
-        chunks: [...current.chunks, { text: chunk, timestamp: Date.now() }],
-        isComplete
-      };
-      
-      return new Map(prev.set(responseId, updated));
+  const initializeResponse = useCallback((responseId, modelInfo = {}) => {
+    if (!responseId) return;
+    setResponsesMap((prev) => {
+      const next = new Map(prev);
+      next.set(responseId, {
+        id: responseId,
+        model: modelInfo.model || modelInfo.modelId || 'AI Model',
+        modelId: modelInfo.modelId || null,
+        provider: modelInfo.provider || 'OpenRouter',
+        content: '',
+        cost: modelInfo.cost ?? null,
+        tokens: modelInfo.tokens ?? null,
+        usage: null,
+        responseTime: null,
+        turnId: modelInfo.turnId || null,
+        error: null,
+        errorCode: null,
+        aborted: false,
+        isComplete: false,
+        timestamp: modelInfo.timestamp || new Date().toISOString(),
+        chunks: [],
+      });
+      return next;
     });
+  }, []);
+
+  const updateResponse = useCallback((responseId, chunk = '', isComplete = false, meta = null) => {
+    if (!responseId) return;
 
     if (isComplete) {
-      setLoadingStates(prev => {
-        const updated = new Map(prev);
-        updated.delete(responseId);
-        return updated;
-      });
-      
-      // Move to completed responses
-      setActiveResponses(prev => {
-        const response = prev.get(responseId);
-        if (response) {
-          setCompletedResponses(completed => 
-            new Map(completed.set(responseId, { ...response, isComplete: true }))
-          );
-        }
-        const updated = new Map(prev);
-        updated.delete(responseId);
-        return updated;
-      });
+      abortControllersRef.current.delete(responseId);
     }
-  }, []);
 
-  // Handle response errors
-  const setResponseError = useCallback((responseId, error) => {
-    setActiveResponses(prev => {
+    setResponsesMap((prev) => {
       const current = prev.get(responseId);
       if (!current) return prev;
-      
-      // Extract error message from various error formats
-      const errorMessage = error?.message || error?.messageText || error?.msg || 
-                          (typeof error === 'string' ? error : 'An error occurred');
-      
+
+      const safeChunk = typeof chunk === 'string' ? chunk : '';
       const updated = {
         ...current,
-        error: errorMessage,
-        isComplete: true
+        content: current.content + safeChunk,
+        chunks:
+          safeChunk.length > 0
+            ? [...current.chunks, { text: safeChunk, timestamp: Date.now() }]
+            : current.chunks,
+        isComplete: Boolean(isComplete),
       };
-      
-      return new Map(prev.set(responseId, updated));
-    });
-    
-    setLoadingStates(prev => {
-      const updated = new Map(prev);
-      updated.delete(responseId);
-      return updated;
+
+      if (meta && typeof meta === 'object') {
+        if (meta.usage !== undefined) updated.usage = meta.usage;
+        if (meta.cost !== undefined) updated.cost = meta.cost;
+        if (meta.responseTime !== undefined) updated.responseTime = meta.responseTime;
+        if (meta.modelId !== undefined) updated.modelId = meta.modelId;
+        if (meta.aborted !== undefined) updated.aborted = Boolean(meta.aborted);
+      }
+
+      const next = new Map(prev);
+      next.set(responseId, updated);
+      return next;
     });
   }, []);
 
-  // Get all responses (active + completed) for rendering
-  const allResponses = useMemo(() => {
-    const combined = new Map([...completedResponses, ...activeResponses]);
-    return Array.from(combined.values()).sort((a, b) => 
-      new Date(a.timestamp) - new Date(b.timestamp)
-    );
-  }, [activeResponses, completedResponses]);
+  const setResponseError = useCallback((responseId, error) => {
+    if (!responseId) return;
+    abortControllersRef.current.delete(responseId);
 
-  // Clear all responses
+    const errorMessage =
+      error?.message ||
+      error?.messageText ||
+      error?.msg ||
+      (typeof error === 'string' ? error : 'An error occurred');
+    const errorCode = error?.code || error?.type || null;
+
+    setResponsesMap((prev) => {
+      const current = prev.get(responseId);
+      if (!current) return prev;
+
+      const next = new Map(prev);
+      next.set(responseId, {
+        ...current,
+        error: errorMessage,
+        errorCode,
+        isComplete: true,
+      });
+      return next;
+    });
+  }, []);
+
+  const abortResponse = useCallback((responseId) => {
+    const controller = abortControllersRef.current.get(responseId);
+    if (controller) {
+      try {
+        controller.abort();
+      } catch {
+        // Ignore abort errors
+      }
+      abortControllersRef.current.delete(responseId);
+    }
+
+    setResponsesMap((prev) => {
+      const current = prev.get(responseId);
+      if (!current || current.isComplete) return prev;
+
+      const next = new Map(prev);
+      next.set(responseId, {
+        ...current,
+        isComplete: true,
+        aborted: true,
+      });
+      return next;
+    });
+  }, []);
+
+  const abortAll = useCallback(() => {
+    const entries = Array.from(abortControllersRef.current.entries());
+    entries.forEach(([, controller]) => {
+      try {
+        controller.abort();
+      } catch {
+        // Ignore abort errors
+      }
+    });
+    abortControllersRef.current.clear();
+
+    setResponsesMap((prev) => {
+      let changed = false;
+      const next = new Map(prev);
+      next.forEach((item, key) => {
+        if (!item.isComplete) {
+          changed = true;
+          next.set(key, {
+            ...item,
+            isComplete: true,
+            aborted: true,
+          });
+        }
+      });
+      return changed ? next : prev;
+    });
+  }, []);
+
   const clearResponses = useCallback(() => {
-    setActiveResponses(new Map());
-    setCompletedResponses(new Map());
-    setLoadingStates(new Map());
+    abortControllersRef.current.clear();
+    setResponsesMap(new Map());
   }, []);
+
+  const allResponses = useMemo(() => {
+    return Array.from(responsesMap.values()).sort(
+      (a, b) => new Date(a.timestamp) - new Date(b.timestamp)
+    );
+  }, [responsesMap]);
+
+  const activeResponses = useMemo(
+    () => allResponses.filter((r) => !r.isComplete && !r.error),
+    [allResponses]
+  );
+
+  const completedResponses = useMemo(
+    () => allResponses.filter((r) => r.isComplete || Boolean(r.error)),
+    [allResponses]
+  );
+
+  const loadingStates = useMemo(
+    () => activeResponses.map((r) => r.id),
+    [activeResponses]
+  );
 
   return {
-    activeResponses: Array.from(activeResponses.values()),
-    completedResponses: Array.from(completedResponses.values()),
+    activeResponses,
+    completedResponses,
     allResponses,
-    loadingStates: Array.from(loadingStates.keys()),
+    loadingStates,
     initializeResponse,
     updateResponse,
     setResponseError,
     clearResponses,
-    hasActiveResponses: activeResponses.size > 0,
-    totalResponses: activeResponses.size + completedResponses.size
+    registerAbortController,
+    abortResponse,
+    abortAll,
+    hasActiveResponses: activeResponses.length > 0,
+    totalResponses: allResponses.length,
   };
 };
 
+function formatAttachments(files) {
+  if (!Array.isArray(files) || files.length === 0) return [];
+  return files
+    .map((file) => {
+      if (!file || typeof file !== 'object') return null;
+      const url = file.url || file.preview || file.dataUrl || null;
+      if (!url) return null;
+      return {
+        type: 'image',
+        url,
+        mimeType: file.type || file.mimeType || 'image/png',
+        name: file.name || 'image',
+        size: file.size || 0,
+      };
+    })
+    .filter(Boolean);
+}
+
 /**
- * Simulates streaming API call to AI model
- * In production, this would connect to actual streaming endpoints
+ * Streams a model response over SSE from POST /api/chat/stream (with clean fallback handling).
  */
-export const streamModelResponse = async (model, userInput, files, onChunk, onComplete, onError, sessionId = null, isLocalSession = true) => {
+export const streamModelResponse = async (
+  model,
+  userInput,
+  files = [],
+  onChunk,
+  onComplete,
+  onError,
+  sessionId = null,
+  _isLocalSession = false,
+  abortSignal = null,
+  options = {}
+) => {
   try {
-    // Validate model ID before proceeding
-    const modelId = model.modelId || model.id;
+    const modelId = model?.modelId || model?.id;
     if (!modelId || typeof modelId !== 'string' || modelId.length < 3) {
       const error = new Error(`Invalid model ID: "${modelId}". Model must have a valid ID.`);
-      console.error('Invalid model detected in streamModelResponse:', { model, modelId });
-      if (onError) onError(error);
+      onError?.(error);
       return;
     }
 
-    // Always use backend API to avoid redundant calls and ensure proper session management
-    try {
-      console.log('Using backend API call with sessionId:', sessionId);
-      const { sendChatMessage } = await import('../lib/api-client');
-      
-      const response = await sendChatMessage({
-        message: userInput,
-        modelId: modelId,
-        sessionId: sessionId || 'local_fallback',
-        options: {
-          temperature: 0.7,
-          max_tokens: 1000
+    const cleanSessionId =
+      typeof sessionId === 'string' &&
+      sessionId.trim() &&
+      sessionId !== 'local_fallback' &&
+      !sessionId.startsWith('local_session_')
+        ? sessionId.trim()
+        : null;
+
+    const attachments = formatAttachments(files);
+    let completed = false;
+    let errored = false;
+
+    const result = await streamChatMessage({
+      message: userInput,
+      modelId,
+      sessionId: cleanSessionId,
+      attachments,
+      options: {
+        temperature: 0.7,
+        max_tokens: 2048,
+        ...(options || {}),
+      },
+      signal: abortSignal,
+      onDelta: (delta) => {
+        if (typeof delta === 'string' && delta.length > 0) {
+          onChunk?.(delta, false);
         }
-      });
+      },
+      onDone: (donePayload) => {
+        completed = true;
+        onComplete?.(donePayload || {});
+      },
+      onError: (normalizedErr) => {
+        errored = true;
+        const code = normalizedErr?.code || 'GENERIC_ERROR';
+        const errMsg = normalizedErr?.message || 'An error occurred';
 
-      if (response.error) {
-        // Backend may return structured errors with a 'type' or 'code' field
-        const code = response.type || response.code || null;
-        const errMsg = typeof response.error === 'string' ? response.error : (response.message || JSON.stringify(response.error || 'Unknown error'));
-
-        // Handle structured error types from API client
-        if (code === 'INSUFFICIENT_TOKENS' || (errMsg && errMsg.includes && errMsg.includes('Insufficient tokens'))) {
-          // Prefer dispatching a lightweight error object and emit a global user update
-          // to prevent Next's dev overlay from showing raw Error stacks and to ensure
-          // the AuthContext can update balances from the backend-provided user snapshot.
-          const message = `💰 ${errMsg}\n\nTip: Your account has been upgraded to 5,000 tokens. Please refresh the page or try again.`;
-
-          // If backend included a user snapshot in the response, dispatch it so
-          // AuthContext (and any listeners) can update immediately.
-          try {
-            const user = response.user || response.data?.user || response.userSummary || null;
-            if (user) {
-              // Dispatch the raw user object in detail for AuthContext compatibility
-              window.dispatchEvent(new CustomEvent('aiPasta:userUpdated', { detail: user }));
-            }
-          } catch (dispatchErr) {
-            // best-effort only
-            console.warn('Failed to dispatch user update for insufficient tokens:', dispatchErr);
-          }
-
-          // Call onError with a plain object (not a real Error) to avoid Next's overlay
-          // swallowing the app and to allow UI code to treat it as a handled domain error.
-          if (onError) onError({ code: 'INSUFFICIENT_TOKENS', message, raw: response });
+        if (code === 'ABORTED') {
+          onError?.({ code: 'ABORTED', name: 'AbortError', message: errMsg, raw: normalizedErr });
           return;
         }
 
-        if (code === 'PAYWALL' || (errMsg && errMsg.includes && errMsg.includes('Access denied'))) {
-          // Surface a clear paywall error as a plain object so callers can
-          // present upgrade UI without triggering the dev overlay.
-          const message = `🔒 ${errMsg}\n\nTip: Try selecting a free model instead.`;
-          try {
-            const user = response.user || response.data?.user || response.userSummary || null;
-            if (user) window.dispatchEvent(new CustomEvent('aiPasta:userUpdated', { detail: user }));
-          } catch (dispatchErr) {
-            console.warn('Failed to dispatch user update for paywall error:', dispatchErr);
-          }
-          if (onError) onError({ code: 'PAYWALL', message, requiredPlan: response.requiredPlan || response.required_plan || null, raw: response });
+        if (code === 'INSUFFICIENT_TOKENS') {
+          onError?.({
+            code: 'INSUFFICIENT_TOKENS',
+            message: `${errMsg} Open Plans to add tokens.`,
+            raw: normalizedErr,
+          });
           return;
         }
 
-  if (code === 'PROVIDER_ERROR' || (errMsg && errMsg.includes && (errMsg.includes('temporarily unavailable') || errMsg.includes('provider')))) {
-          // Normalize provider-related errors as plain objects and dispatch user update if provided
-          const providerName = response.provider || response.providerName || null;
-          const defaultMsg = providerName ? `AI provider ${providerName} temporarily unavailable. Please try again.` : 'AI provider temporarily unavailable. Please try again.';
-          const providerIssueRegex = /provider is not defined|provider not defined|cannot read property 'provider'/i;
-          const friendlyMsg = (typeof errMsg === 'string' && providerIssueRegex.test(errMsg)) ? defaultMsg : errMsg;
-          try {
-            const user = response.user || response.data?.user || response.userSummary || null;
-            if (user) window.dispatchEvent(new CustomEvent('aiPasta:userUpdated', { detail: user }));
-          } catch (dispatchErr) {
-            console.warn('Failed to dispatch user update for provider error:', dispatchErr);
-          }
-          if (onError) onError({ code: 'PROVIDER_ERROR', message: `⏳ ${friendlyMsg}`, provider: providerName, raw: response });
+        if (code === 'PAYWALL') {
+          onError?.({
+            code: 'PAYWALL',
+            message: `${errMsg} Try selecting a free model or upgrading your plan.`,
+            requiredPlan: normalizedErr?.requiredPlan || 'pro',
+            raw: normalizedErr,
+          });
           return;
         }
 
-        if (errMsg && errMsg.toLowerCase && (errMsg.toLowerCase().includes('rate limit') || errMsg.toLowerCase().includes('rate_limit'))) {
-          const message = `⏱️ ${errMsg}\n\nTip: Please wait a moment before trying again.`;
-          try {
-            const user = response.user || response.data?.user || response.userSummary || null;
-            if (user) window.dispatchEvent(new CustomEvent('aiPasta:userUpdated', { detail: user }));
-          } catch (dispatchErr) {
-            console.warn('Failed to dispatch user update for rate-limit error:', dispatchErr);
-          }
-          if (onError) onError({ code: 'RATE_LIMIT', message, raw: response });
+        if (code === 'PROVIDER_ERROR') {
+          onError?.({
+            code: 'PROVIDER_ERROR',
+            message: errMsg,
+            provider: normalizedErr?.provider || null,
+            raw: normalizedErr,
+          });
           return;
         }
 
-        // Fallback: report generic error through callback as a plain object to avoid Next.js overlay
-        if (onError) onError({ code: 'GENERIC_ERROR', message: errMsg, raw: response });
-        return;
-      }
-
-      // Send the full response at once (can be enhanced later for actual streaming)
-      const aiResponse = response.data?.aiMessage?.content || 'No response generated';
-      console.log('Backend API response received, content length:', aiResponse.length);
-      
-      // Send the complete response as a single chunk to avoid duplication issues
-      onChunk(aiResponse, true);
-      console.log('Response sent as single chunk, content:', aiResponse.substring(0, 100) + '...');
-      
-      onComplete(response);
-      return;
-    } catch (backendError) {
-      console.error('Backend API failed:', backendError);
-
-      // Map certain backend messages to friendly codes/messages but keep
-      // the payload as a plain object to avoid triggering dev overlays.
-      let code = 'BACKEND_ERROR';
-      let message = backendError.message || 'Backend request failed';
-
-      try {
-        if (backendError.message && backendError.message.includes('Insufficient tokens')) {
-          code = 'INSUFFICIENT_TOKENS';
-          message = `💰 Token limit reached! ${backendError.message}`;
-        } else if (backendError.message && backendError.message.includes('Access denied')) {
-          code = 'PAYWALL';
-          message = `🔒 ${backendError.message}`;
-        } else if (backendError.message && (backendError.message.includes('Network Error') || backendError.message.includes('fetch') || backendError.message.includes('Failed to fetch') || backendError.message.includes('ERR_NETWORK') || backendError.name === 'TypeError')) {
-          code = 'BACKEND_OFFLINE';
-          message = '🔌 Backend is currently offline. Please check if the backend server is running and try again.';
-        } else if (backendError.message && (backendError.message.includes('500') || backendError.message.includes('Internal Server Error'))) {
-          code = 'SERVER_ERROR';
-          message = '⚠️ Server error. Please try again in a moment.';
-        } else if (backendError.message && backendError.message.includes('temporarily unavailable')) {
-          code = 'PROVIDER_ERROR';
-          message = '⏳ Service temporarily unavailable. Please try again in a few moments.';
-        }
-      } catch (mapErr) {
-        console.warn('Failed to normalize backend error:', mapErr);
-      }
-
-      // Best-effort: dispatch any included user snapshot to update balances
-      try {
-        const maybeUser = backendError.response?.data?.user || backendError.user || null;
-  if (maybeUser) window.dispatchEvent(new CustomEvent('aiPasta:userUpdated', { detail: maybeUser }));
-      } catch (dispatchErr) {
-        console.warn('Failed to dispatch user update from backend error:', dispatchErr);
-      }
-
-      if (onError) onError({ code, message, raw: backendError });
-      return;
-    }
-    
-    // Final fallback: Generate a helpful error response
-    console.error('All response methods failed for model:', modelId);
-    const errorMessage = `Sorry, I'm unable to generate a response using the ${model.name || modelId} model right now. This could be due to:\n\n• The model may be temporarily unavailable\n• Network connectivity issues\n• Backend service is down\n\nPlease try:\n• Selecting a different model\n• Refreshing the page\n• Checking your internet connection`;
-    
-    // Send the error message as a single chunk to avoid duplication
-    onChunk(errorMessage, true);
-    
-    onComplete({ 
-      content: errorMessage, 
-      model: modelId, 
-      error: 'No available response method',
-      isErrorResponse: true 
+        onError?.({
+          code,
+          message: errMsg,
+          raw: normalizedErr,
+        });
+      },
     });
-    return;
-    
+
+    if (!completed && !errored && result?.success) {
+      onComplete?.(result.data || {});
+    }
   } catch (error) {
     console.error('Stream response error:', error);
-    onError(error);
+    onError?.(error);
   }
 };

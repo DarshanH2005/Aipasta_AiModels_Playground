@@ -67,6 +67,8 @@ app.use(helmet({
         "'self'", 
         "https://api.openai.com", 
         "https://api-inference.huggingface.co",
+        "https://router.huggingface.co",
+        "https://openrouter.ai",
         "https://*.razorpay.com",
         ...cspSources
       ],
@@ -86,16 +88,54 @@ app.use(helmet({
 }));
 
 // CORS configuration
+const parseAllowedOrigins = () => {
+  const origins = new Set();
+  const addOrigins = (raw) => {
+    if (!raw || typeof raw !== 'string') return;
+    raw.split(',').forEach((item) => {
+      const normalized = item.trim().replace(/\/+$/, '');
+      if (normalized) origins.add(normalized);
+    });
+  };
+
+  addOrigins(process.env.FRONTEND_URL);
+  addOrigins(process.env.ALLOWED_ORIGINS);
+
+  if (process.env.NODE_ENV !== 'production') {
+    origins.add('http://localhost:3000');
+    origins.add('http://localhost:3001');
+    origins.add('http://127.0.0.1:3000');
+    origins.add('http://127.0.0.1:3001');
+  }
+
+  return origins;
+};
+
+const allowedOrigins = parseAllowedOrigins();
+const isLocalhostOrigin = (origin) => /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin);
+
 const corsOptions = {
-  origin: process.env.NODE_ENV === 'production' 
-    ? [process.env.FRONTEND_URL, 'https://aipasta-frontend.vercel.app', 'http://localhost:3000'] 
-    : ['http://localhost:3000', 'http://localhost:3001'],
+  origin: (origin, callback) => {
+    if (!origin) {
+      return callback(null, true);
+    }
+    const normalizedOrigin = origin.trim().replace(/\/+$/, '');
+    if (
+      allowedOrigins.has(normalizedOrigin) ||
+      (process.env.NODE_ENV !== 'production' && isLocalhostOrigin(normalizedOrigin))
+    ) {
+      return callback(null, true);
+    }
+    return callback(null, false);
+  },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
   allowedHeaders: [
     'Content-Type', 
     'Authorization', 
     'X-Requested-With', 
+    'x-api-key',
+    'x-admin-bootstrap-secret',
     'x-fingerprint-id',
     'x-rtb-fingerprint-id',
     'x-client-info',
@@ -112,46 +152,53 @@ const corsOptions = {
 };
 
 app.use(cors(corsOptions));
-app.use(compression());
+app.use(compression({
+  filter: (req, res) => {
+    const contentType = res.getHeader('Content-Type');
+    if (
+      req.path.endsWith('/stream') ||
+      (typeof contentType === 'string' && contentType.includes('text/event-stream'))
+    ) {
+      return false;
+    }
+    return compression.filter(req, res);
+  }
+}));
 
 // Rate limiting
+const rateLimitWindowMs = parseInt(process.env.RATE_LIMIT_WINDOW_MS, 10) || 15 * 60 * 1000;
+const rateLimitMaxRequests = parseInt(process.env.RATE_LIMIT_MAX_REQUESTS, 10) || (process.env.NODE_ENV === 'production' ? 100 : 1000);
+const authRateLimitMaxRequests = parseInt(process.env.AUTH_RATE_LIMIT_MAX_REQUESTS, 10) || (process.env.NODE_ENV === 'production' ? 10 : 100);
+
 const limiter = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 minutes
-  max: process.env.NODE_ENV === 'production' ? 100 : 1000, // Limit each IP
+  windowMs: rateLimitWindowMs,
+  max: rateLimitMaxRequests,
   message: {
+    status: 'fail',
+    code: 'RATE_LIMIT',
     error: 'Too many requests from this IP, please try again later.',
-    retryAfter: '15 minutes'
+    retryAfter: `${Math.ceil(rateLimitWindowMs / 60000)} minutes`
   },
   standardHeaders: true,
   legacyHeaders: false,
-  // Skip trust proxy validation in production (Render handles this)
-  trustProxy: process.env.NODE_ENV === 'production',
-  keyGenerator: (req) => {
-    // Use X-Forwarded-For header in production, fallback to IP
-    return process.env.NODE_ENV === 'production' 
-      ? req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip
-      : req.ip;
-  }
+  keyGenerator: (req) => req.ip
 });
 
 app.use(limiter);
 
 // More strict rate limiting for auth routes
 const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 minutes
-  max: process.env.NODE_ENV === 'production' ? 10 : 100, // More lenient in development
+  windowMs: rateLimitWindowMs,
+  max: authRateLimitMaxRequests,
   message: {
+    status: 'fail',
+    code: 'RATE_LIMIT',
     error: 'Too many authentication attempts, please try again later.',
-    retryAfter: '15 minutes'
+    retryAfter: `${Math.ceil(rateLimitWindowMs / 60000)} minutes`
   },
-  // Skip trust proxy validation in production (Render handles this)
-  trustProxy: process.env.NODE_ENV === 'production',
-  keyGenerator: (req) => {
-    // Use X-Forwarded-For header in production, fallback to IP
-    return process.env.NODE_ENV === 'production' 
-      ? req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip
-      : req.ip;
-  }
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => req.ip
 });
 
 // Body parsing middleware
@@ -170,11 +217,13 @@ if (process.env.NODE_ENV !== 'test') {
 
 // Health check endpoint
 app.get('/health', (req, res) => {
-  res.status(200).json({
-    status: 'OK',
+  const isDbConnected = mongoose.connection.readyState === 1;
+  res.status(isDbConnected ? 200 : 503).json({
+    status: isDbConnected ? 'OK' : 'DEGRADED',
+    db: isDbConnected ? 'connected' : 'disconnected',
     timestamp: new Date().toISOString(),
     uptime: process.uptime(),
-    environment: process.env.NODE_ENV,
+    environment: process.env.NODE_ENV || 'development',
     version: process.env.npm_package_version || '1.0.0'
   });
 });
@@ -206,7 +255,7 @@ app.use('/api/auth', authLimiter, authRoutes);
 app.use('/api/models', optionalAuth, modelsRoutes);
 app.use('/api/chat', authenticateToken, chatRoutes);
 app.use('/api/user', authenticateToken, userRoutes);
-app.use('/api/admin', authenticateToken, adminRoutes);
+app.use('/api/admin', adminRoutes); // Auth enforced per-route inside adminRoutes (allows safe bootstrap when 0 admins)
 app.use('/api/plans', planRoutes); // Plans route (some endpoints require auth, handled in route)
 app.use('/api/webhooks', webhookRoutes); // Webhook routes for payment providers
 
@@ -214,7 +263,7 @@ app.use('/api/webhooks', webhookRoutes); // Webhook routes for payment providers
 app.get('/', (req, res) => {
   res.json({
     name: 'AI Pasta Backend',
-    version: '1.0.0',
+    version: process.env.npm_package_version || '1.0.0',
     description: 'Backend API for AI Pasta - Multi-provider AI model playground',
     endpoints: {
       health: '/health',
@@ -222,7 +271,9 @@ app.get('/', (req, res) => {
       models: '/api/models',
       chat: '/api/chat',
       user: '/api/user',
-      admin: '/api/admin'
+      admin: '/api/admin',
+      plans: '/api/plans',
+      webhooks: '/api/webhooks'
     }
   });
 });
@@ -232,7 +283,7 @@ app.use('*', (req, res) => {
   res.status(404).json({
     error: 'Not Found',
     message: `Route ${req.originalUrl} not found`,
-    availableEndpoints: ['/health', '/api/auth', '/api/models', '/api/chat', '/api/user', '/api/admin']
+    availableEndpoints: ['/health', '/api/auth', '/api/models', '/api/chat', '/api/user', '/api/admin', '/api/plans', '/api/webhooks']
   });
 });
 
@@ -251,7 +302,7 @@ const connectDB = async () => {
     // Optional: enable insecure TLS for debugging only. Set MONGODB_TLS_INSECURE=true
     // to allow connecting when there's TLS interception or invalid certs. Do NOT
     // enable in production.
-    if (process.env.MONGODB_TLS_INSECURE === 'true') {
+    if (process.env.MONGODB_TLS_INSECURE === 'true' && process.env.NODE_ENV !== 'production') {
       mongoOptions.tls = true;
       mongoOptions.tlsAllowInvalidCertificates = true;
       mongoOptions.tlsAllowInvalidHostnames = true;
