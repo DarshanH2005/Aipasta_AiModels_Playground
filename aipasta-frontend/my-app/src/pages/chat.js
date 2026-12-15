@@ -1,6 +1,5 @@
 import { useState, useRef, useEffect, useCallback, lazy, Suspense } from 'react';
 import Head from 'next/head';
-import Link from 'next/link';
 import { useAuth } from '../contexts/AuthContext';
 import {
   useToast,
@@ -12,19 +11,11 @@ import {
 import ThemeToggle from '../components/ui/working-theme-toggle';
 import { AuthModal, ModelSelectionModal } from '../features';
 import {
-  IconChevronRight,
-  IconCoins,
   IconLogout,
-  IconMessagePlus,
   IconPin,
   IconPinned,
-  IconRefresh,
   IconSettings,
-  IconSparkles,
   IconTrash,
-  IconWifi,
-  IconWifiOff,
-  IconX,
 } from '@tabler/icons-react';
 
 import { useStreamingResponses, streamModelResponse } from '../hooks/useStreamingResponses';
@@ -46,40 +37,6 @@ import ChatInputBar from '../features/chat/components/ChatInputBar';
 
 const SettingsModal = lazy(() => import('../shared/components/SettingsModal'));
 const PlansModal = lazy(() => import('../shared/components/PlansModal'));
-
-function AiPastaLogo({ className = 'w-7 h-7' }) {
-  return (
-    <svg
-      viewBox="0 0 32 32"
-      fill="none"
-      xmlns="http://www.w3.org/2000/svg"
-      className={className}
-      aria-hidden="true"
-    >
-      <rect width="32" height="32" rx="9" className="fill-violet-600 dark:fill-violet-500" />
-      <path
-        d="M8.5 11.5C11.5 8.5 15 8.5 16 12C17 15.5 20.5 15.5 23.5 12.5"
-        stroke="white"
-        strokeWidth="2.4"
-        strokeLinecap="round"
-      />
-      <path
-        d="M8.5 16.5C11.5 13.5 15 13.5 16 17C17 20.5 20.5 20.5 23.5 17.5"
-        stroke="white"
-        strokeOpacity="0.82"
-        strokeWidth="2.4"
-        strokeLinecap="round"
-      />
-      <path
-        d="M8.5 21.5C11.5 18.5 15 18.5 16 22C17 24 20.5 24 23.5 22"
-        stroke="white"
-        strokeOpacity="0.6"
-        strokeWidth="2.4"
-        strokeLinecap="round"
-      />
-    </svg>
-  );
-}
 
 function getModelTokenCost(model) {
   if (!model) return 10;
@@ -105,7 +62,6 @@ function ChatPageContent({
   setOpen,
   locked,
   setLocked,
-  showPlansModal,
   setShowPlansModal,
 }) {
   const toast = useToast();
@@ -115,7 +71,6 @@ function ChatPageContent({
     isAuthenticated,
     loading: authLoading,
     logout,
-    refreshUser,
   } = useAuth();
 
   const [isClient, setIsClient] = useState(false);
@@ -128,8 +83,7 @@ function ChatPageContent({
   });
   const [isReconnecting, setIsReconnecting] = useState(false);
   const reconnectingRef = useRef(false);
-  const [error, setError] = useState(null);
-  const [layoutMode, setLayoutMode] = useState('columns');
+  const [, setError] = useState(null);
 
   const updateBackendStatus = useCallback((isOnline) => {
     setBackendStatus((prev) => ({
@@ -359,6 +313,9 @@ function ChatPageContent({
       return;
     }
 
+    const currentInput = inputValue;
+    const currentFiles = attachedFiles;
+
     if (!backendStatus.isOnline || isReconnecting) {
       if (!isReconnecting) handleBackendOffline();
       return;
@@ -388,9 +345,6 @@ function ChatPageContent({
     }
 
     setIsSubmitting(true);
-
-    const currentInput = inputValue;
-    const currentFiles = attachedFiles;
 
     let sessionId = currentSessionId;
     if (!sessionId) {
@@ -552,14 +506,28 @@ function ChatPageContent({
     }
   };
 
-  const isSidebarExpanded = open || locked;
+  const sidebarLinks =
+    user?.role === 'admin'
+      ? [
+          {
+            label: 'Admin Panel',
+            href: '/admin',
+            icon: IconSettings,
+          },
+        ]
+      : [];
 
   return (
     <>
       <Head>
-        <title>AI Pasta — Multi-Model Chat</title>
+        <title>AI Pasta - Chat</title>
+        <meta
+          name="description"
+          content="Chat with AI models through AI Pasta"
+        />
       </Head>
 
+      {/* Model Selection Modal */}
       <ModelSelectionModal
         isOpen={showModelModal}
         onClose={() => setShowModelModal(false)}
@@ -568,302 +536,247 @@ function ChatPageContent({
         onModelsChange={setSelectedModels}
       />
 
-      <div className="h-screen flex bg-[var(--bg-app)] text-[var(--text-primary)] p-0 lg:p-2.5 gap-0 lg:gap-2.5 overflow-hidden">
-        <Sidebar open={open} setOpen={setOpen} animate={true} locked={locked} setLocked={setLocked}>
-          <SidebarBody className="gap-3">
-            {/* Brand + Pin Header */}
-            <div
-              className={`flex items-center flex-shrink-0 rounded-xl bg-slate-100/80 dark:bg-zinc-800/70 border border-slate-200/70 dark:border-white/5 ${
-                isSidebarExpanded ? 'justify-between px-3 py-2.5 pr-10 lg:pr-3' : 'justify-center p-2'
-              }`}
-            >
-              <Link
-                href="/"
-                aria-label="AI Pasta Home"
-                className="flex items-center gap-2.5 min-w-0 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500"
+      {/* Mobile-First Responsive Layout */}
+      <div className="h-screen flex bg-gray-50 dark:bg-neutral-950 p-2 gap-2">
+        {/* Enhanced Mobile Overlay */}
+        {open && (
+          <div
+            className="fixed inset-0 bg-black/50 backdrop-blur-sm z-40 lg:hidden transition-all duration-300 ease-in-out animate-in fade-in-0"
+            onClick={() => setOpen(false)}
+          />
+        )}
+
+        <Sidebar
+          open={open}
+          setOpen={setOpen}
+          animate={true}
+          locked={locked}
+          setLocked={setLocked}
+        >
+          <SidebarBody
+            className={`flex flex-col gap-2 h-full bg-white dark:bg-neutral-900 shadow-xl border border-gray-200 dark:border-neutral-800 p-4 transition-all duration-300 ease-in-out ${
+              open
+                ? 'fixed inset-y-0 left-0 z-50 w-80 lg:relative lg:w-auto rounded-none lg:rounded-xl transform translate-x-0'
+                : 'rounded-xl transform -translate-x-full lg:translate-x-0'
+            }`}
+          >
+            <div className="flex flex-col space-y-2 flex-shrink-0">
+              {/* Logo Card */}
+              <div
+                className={`flex items-center ${
+                  !(open || locked) ? 'justify-center p-2' : 'justify-between p-3'
+                } bg-gray-50 dark:bg-neutral-800 rounded-lg shadow-sm`}
               >
-                <AiPastaLogo className="w-7 h-7 shrink-0" />
-                {isSidebarExpanded && (
-                  <span className="font-bold text-base tracking-tight text-slate-900 dark:text-zinc-100 truncate">
-                    AI Pasta
-                  </span>
-                )}
-              </Link>
-
-              {isSidebarExpanded && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const nextLocked = !locked;
-                    setLocked(nextLocked);
-                    if (nextLocked) setOpen(true);
-                  }}
-                  aria-label={locked ? 'Unlock sidebar' : 'Pin sidebar open'}
-                  aria-pressed={locked}
-                  title={locked ? 'Unpin sidebar' : 'Pin sidebar open'}
-                  className={`hidden lg:inline-flex h-8 w-8 items-center justify-center rounded-lg active:scale-[0.97] transition-[transform,background-color,color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500 ${
-                    locked
-                      ? 'bg-violet-500/15 text-violet-600 dark:text-violet-400'
-                      : 'text-slate-500 dark:text-zinc-400 hover:bg-slate-200/70 dark:hover:bg-zinc-700'
-                  }`}
-                >
-                  {locked ? (
-                    <IconPinned className="h-4 w-4" aria-hidden="true" />
-                  ) : (
-                    <IconPin className="h-4 w-4" aria-hidden="true" />
-                  )}
-                </button>
-              )}
-            </div>
-
-            {/* Backend Status + Token Wallet / Plans */}
-            <div className="flex flex-col gap-2 flex-shrink-0">
-              {isSidebarExpanded ? (
-                <div className="rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/80 dark:bg-zinc-800/50 p-2.5 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <div
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium ${
-                        backendStatus.isOnline
-                          ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
-                          : 'bg-rose-500/10 text-rose-700 dark:text-rose-400'
-                      }`}
-                    >
-                      {backendStatus.isOnline ? (
-                        <IconWifi className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                      ) : (
-                        <IconWifiOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                      )}
-                      <span>
-                        {backendStatus.isOnline ? 'Backend Online' : 'Offline Mode'}
-                      </span>
+                {!(open || locked) ? (
+                  <div className="text-2xl">🍝</div>
+                ) : (
+                  <>
+                    <div className="flex items-center space-x-3">
+                      <div className="text-2xl">🍝</div>
+                      <div className="font-bold text-xl text-neutral-800 dark:text-neutral-100 whitespace-nowrap overflow-hidden">
+                        AI Pasta
+                      </div>
                     </div>
-
-                    {!backendStatus.isOnline && (
-                      <button
-                        type="button"
-                        onClick={handleBackendOffline}
-                        disabled={isReconnecting}
-                        aria-label="Retry backend connection"
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-50 active:scale-[0.97] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
-                      >
-                        <IconRefresh
-                          className={`w-3 h-3 ${isReconnecting ? 'animate-spin' : ''}`}
-                          aria-hidden="true"
-                        />
-                        <span>{isReconnecting ? 'Retrying' : 'Retry'}</span>
-                      </button>
-                    )}
-                  </div>
-
-                  {/* Live Token Balance Pill + Plans Trigger */}
-                  <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-200/70 dark:border-white/10">
-                    <div className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-zinc-200 tabular-nums">
-                      <IconCoins className="w-4 h-4 text-amber-500 shrink-0" aria-hidden="true" />
-                      <span>{isClient ? credits.toLocaleString() : '0'} TOK</span>
-                    </div>
-
                     <button
                       type="button"
                       onClick={() => {
-                        setShowPlansModal(true);
-                        if (typeof window !== 'undefined' && window.innerWidth < 1024) {
-                          setOpen(false);
+                        const newLocked = !locked;
+                        setLocked(newLocked);
+                        if (newLocked) {
+                          setOpen(true);
                         }
                       }}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-violet-600/10 hover:bg-violet-600/20 text-violet-700 dark:text-violet-300 border border-violet-500/20 active:scale-[0.97] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500"
+                      className={`p-2 rounded-lg transition-colors ${
+                        locked
+                          ? 'bg-purple-100 dark:bg-purple-900/30 text-purple-600 dark:text-purple-400'
+                          : 'text-neutral-500 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-700 hover:text-neutral-700 dark:hover:text-neutral-200'
+                      }`}
+                      title={locked ? 'Unpin sidebar' : 'Pin sidebar open'}
                     >
-                      <IconSparkles className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>Plans</span>
-                      <IconChevronRight className="w-3 h-3" aria-hidden="true" />
+                      {locked ? (
+                        <IconPinned className="h-4 w-4" />
+                      ) : (
+                        <IconPin className="h-4 w-4" />
+                      )}
                     </button>
-                  </div>
+                  </>
+                )}
+              </div>
+
+              {/* Status Card */}
+              <div
+                className={`bg-white dark:bg-neutral-800 rounded-lg shadow-sm border border-gray-200 dark:border-neutral-700 ${
+                  !(open || locked) ? 'p-2' : 'p-3'
+                }`}
+              >
+                <div
+                  className={`w-full flex items-center justify-center ${
+                    !(open || locked) ? 'p-1' : 'p-2'
+                  } rounded-lg ${
+                    backendStatus.isOnline
+                      ? 'bg-green-100 dark:bg-green-900/30 text-green-600 dark:text-green-400'
+                      : 'bg-red-100 dark:bg-red-900/30 text-red-600 dark:text-red-400'
+                  }`}
+                >
+                  <div
+                    className={`w-3 h-3 rounded-full ${
+                      backendStatus.isOnline ? 'bg-green-500' : 'bg-red-500'
+                    } ${!(open || locked) ? 'animate-pulse' : 'mr-2'}`}
+                    title={
+                      backendStatus.isOnline ? 'Backend Online' : 'Backend Offline'
+                    }
+                  />
+                  {(open || locked) && (
+                    <span className="text-xs font-medium">
+                      {backendStatus.isOnline ? 'Backend Online' : 'Offline Mode'}
+                    </span>
+                  )}
                 </div>
-              ) : (
-                <div className="flex flex-col items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={!backendStatus.isOnline ? handleBackendOffline : undefined}
-                    title={backendStatus.isOnline ? 'Backend Online' : 'Offline — Click to retry'}
-                    aria-label={backendStatus.isOnline ? 'Backend Online' : 'Retry backend connection'}
-                    className={`w-10 h-10 rounded-xl flex items-center justify-center border ${
-                      backendStatus.isOnline
-                        ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-600 dark:text-emerald-400'
-                        : 'bg-rose-500/10 border-rose-500/20 text-rose-600 dark:text-rose-400 active:scale-[0.97]'
-                    }`}
-                  >
-                    {backendStatus.isOnline ? (
-                      <IconWifi className="w-4 h-4" aria-hidden="true" />
-                    ) : (
-                      <IconWifiOff className="w-4 h-4" aria-hidden="true" />
-                    )}
-                  </button>
+              </div>
 
-                  <button
-                    type="button"
-                    onClick={handleStartNewChat}
-                    title="New Chat"
-                    aria-label="Start new chat"
-                    className="w-10 h-10 rounded-xl flex items-center justify-center bg-violet-600 hover:bg-violet-500 text-white active:scale-[0.97] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500"
-                  >
-                    <IconMessagePlus className="w-4 h-4" aria-hidden="true" />
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setShowPlansModal(true)}
-                    title={`Tokens: ${credits.toLocaleString()} — View Plans`}
-                    aria-label="Open plans and token balance"
-                    className="w-10 h-10 rounded-xl flex items-center justify-center bg-amber-500/10 border border-amber-500/20 text-amber-600 dark:text-amber-400 hover:bg-amber-500/20 active:scale-[0.97] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500"
-                  >
-                    <IconCoins className="w-4 h-4" aria-hidden="true" />
-                  </button>
+              {/* Navigation */}
+              {sidebarLinks.length > 0 && (
+                <div className="flex flex-col gap-1 flex-shrink-0">
+                  {sidebarLinks.map((link, idx) => (
+                    <a
+                      key={idx}
+                      href={link.href}
+                      className={`flex items-center ${
+                        !(open || locked)
+                          ? 'p-2 justify-center touch-target'
+                          : 'p-3 sm:p-2 touch-target'
+                      } rounded-lg text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200 dark:hover:bg-neutral-700 hover:text-neutral-800 dark:hover:text-neutral-100 transition-colors`}
+                    >
+                      <link.icon className="w-5 h-5" />
+                      {(open || locked) && (
+                        <span className="ml-3 text-sm font-medium whitespace-nowrap">
+                          {link.label}
+                        </span>
+                      )}
+                    </a>
+                  ))}
                 </div>
               )}
             </div>
 
-            {/* Recent Chats List */}
-            {isSidebarExpanded && (
-              <div className="flex-1 min-h-0 flex flex-col rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/70 dark:bg-zinc-800/40 p-2.5 overflow-hidden">
-                <div className="flex items-center justify-between mb-2 px-1 flex-shrink-0">
-                  <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-zinc-400">
+            {/* Chat History Card - Only show when open or locked */}
+            {(open || locked) && (
+              <div className="bg-white dark:bg-neutral-800 rounded-lg shadow-sm border border-gray-200 dark:border-neutral-700 p-3 flex-1 min-h-0 overflow-hidden flex flex-col">
+                <div className="flex items-center justify-between mb-3 min-w-0 flex-shrink-0">
+                  <div className="text-xs font-medium text-neutral-500 dark:text-neutral-400 uppercase tracking-wider truncate">
                     Recent Chats
-                  </span>
+                  </div>
                   <button
                     type="button"
                     onClick={handleStartNewChat}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium text-violet-700 dark:text-violet-300 hover:bg-violet-500/10 active:scale-[0.97] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500"
+                    className="text-xs text-purple-600 hover:text-purple-700 dark:text-purple-400 dark:hover:text-purple-300 font-medium px-2 py-1 rounded-md hover:bg-purple-50 dark:hover:bg-purple-900/20 transition-colors flex-shrink-0"
                   >
-                    <IconMessagePlus className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>New</span>
+                    New Chat
                   </button>
                 </div>
 
-                <div className="flex-1 min-h-0 overflow-y-auto scrollbar-custom space-y-1 pr-0.5">
+                <div className="overflow-hidden rounded-lg bg-gray-50 dark:bg-neutral-700 p-2 min-w-0 flex-1 flex flex-col relative">
                   {chatSessionsLoading ? (
-                    <div className="text-xs text-slate-500 dark:text-zinc-400 p-4 text-center">
-                      Loading conversations...
+                    <div className="text-xs text-neutral-400 dark:text-neutral-500 p-3 text-center">
+                      Loading chats...
                     </div>
                   ) : chatSessions.length === 0 ? (
-                    <div className="text-xs text-slate-500 dark:text-zinc-400 p-4 text-center">
+                    <div className="text-xs text-neutral-400 dark:text-neutral-500 p-3 text-center">
                       No chat history yet
                     </div>
                   ) : (
-                    chatSessions.map((session) => {
-                      const sessionId = session._id || session.id;
-                      const isActive = currentSessionId === sessionId;
-                      return (
-                        <div
-                          key={sessionId}
-                          className={`group grid grid-cols-[1fr_auto] items-center rounded-xl border transition-colors ${
-                            isActive
-                              ? 'bg-violet-50 dark:bg-violet-500/15 border-violet-200 dark:border-violet-500/30'
-                              : 'bg-white/80 dark:bg-zinc-900/60 border-transparent hover:border-slate-200 dark:hover:border-white/10 hover:bg-white dark:hover:bg-zinc-800/80'
-                          }`}
-                        >
-                          <button
-                            type="button"
-                            onClick={() => handleLoadChat(sessionId)}
-                            className="text-left px-2.5 py-2 min-w-0 w-full rounded-l-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500"
-                          >
+                    <>
+                      <div className="space-y-0.5 flex-1 overflow-y-auto overflow-x-hidden scrollbar-custom min-w-0">
+                        {!currentSessionId && (
+                          <div className="grid grid-cols-[1fr] items-center group rounded-lg transition-all shadow-sm min-w-0 bg-purple-100 dark:bg-purple-900/30 border border-purple-200 dark:border-purple-800">
+                            <div className="text-left p-2 text-xs transition-colors min-w-0 w-full">
+                              <div className="font-medium truncate min-w-0 text-xs text-purple-700 dark:text-purple-300">
+                                New Chat
+                              </div>
+                              <div className="text-purple-500 dark:text-purple-400 mt-0.5 truncate text-xs opacity-75">
+                                Start typing to create...
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                        {chatSessions.map((session) => {
+                          const sessionId = session._id || session.id;
+                          return (
                             <div
-                              className={`text-xs font-medium truncate ${
-                                isActive
-                                  ? 'text-violet-800 dark:text-violet-200'
-                                  : 'text-slate-700 dark:text-zinc-200'
+                              key={sessionId}
+                              className={`grid grid-cols-[1fr_auto] items-center group rounded-lg transition-all shadow-sm min-w-0 ${
+                                currentSessionId === sessionId
+                                  ? 'bg-purple-100 dark:bg-purple-900/30 border border-purple-200 dark:border-purple-800'
+                                  : 'bg-white dark:bg-neutral-800 hover:bg-neutral-50 dark:hover:bg-neutral-700 border border-transparent hover:border-gray-200 dark:hover:border-neutral-700'
                               }`}
                             >
-                              {session.title || 'Untitled Chat'}
+                              <button
+                                type="button"
+                                onClick={() => handleLoadChat(sessionId)}
+                                className="text-left p-3 sm:p-2 text-xs transition-colors min-w-0 w-full touch-target"
+                              >
+                                <div
+                                  className={`font-medium truncate min-w-0 text-xs ${
+                                    currentSessionId === sessionId
+                                      ? 'text-purple-700 dark:text-purple-300'
+                                      : 'text-neutral-600 dark:text-neutral-400'
+                                  }`}
+                                >
+                                  {session.title || 'Untitled Chat'}
+                                </div>
+                                <div className="text-neutral-400 dark:text-neutral-500 mt-0.5 truncate text-xs opacity-75">
+                                  {new Date(session.createdAt).toLocaleDateString()}
+                                </div>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleDeleteSession(sessionId, () => setMessages([]))
+                                }
+                                className="opacity-0 group-hover:opacity-100 p-1.5 text-neutral-400 hover:text-red-500 transition-all rounded-md hover:bg-red-50 dark:hover:bg-red-900/20 flex-shrink-0"
+                                title="Delete chat"
+                              >
+                                <IconTrash className="w-3 h-3" />
+                              </button>
                             </div>
-                            <div className="text-[11px] text-slate-500 dark:text-zinc-500 mt-0.5 truncate tabular-nums">
-                              {new Date(session.createdAt).toLocaleDateString()}
-                            </div>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleDeleteSession(sessionId, () => setMessages([]));
-                            }}
-                            aria-label={`Delete conversation ${session.title || 'Untitled'}`}
-                            title="Delete conversation"
-                            className="mr-1 inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 dark:text-zinc-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-500/10 opacity-100 lg:opacity-0 lg:group-hover:opacity-100 lg:group-focus-within:opacity-100 focus-visible:opacity-100 active:scale-[0.97] transition-[transform,opacity,color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
-                          >
-                            <IconTrash className="w-3.5 h-3.5" aria-hidden="true" />
-                          </button>
-                        </div>
-                      );
-                    })
+                          );
+                        })}
+                      </div>
+                      {chatSessions.length > 8 && (
+                        <div className="absolute bottom-0 left-0 right-0 h-4 bg-gradient-to-t from-gray-50 dark:from-neutral-700 to-transparent pointer-events-none rounded-b-lg"></div>
+                      )}
+                    </>
                   )}
                 </div>
               </div>
             )}
 
-            {/* Sidebar Footer */}
-            <SidebarFooter>
-              {isSidebarExpanded ? (
-                <div className="rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/80 dark:bg-zinc-800/50 p-2 space-y-1">
-                  <div className="flex items-center justify-between px-2 py-1.5 rounded-lg">
-                    <div className="flex items-center gap-2.5">
-                      <ThemeToggle size="sm" />
-                      <span className="text-xs font-medium text-slate-700 dark:text-zinc-200">
-                        Appearance
-                      </span>
-                    </div>
+            {/* Sidebar footer - only show when expanded */}
+            {(open || locked) && (
+              <SidebarFooter className="px-0">
+                <div className="bg-white dark:bg-neutral-800 rounded-lg shadow-sm border border-gray-200 dark:border-neutral-700 p-3 space-y-2">
+                  <div className="flex items-center p-2 rounded-lg hover:bg-gray-50 dark:hover:bg-neutral-700 transition-colors">
+                    <ThemeToggle size="sm" />
+                    <span className="ml-3 text-sm font-medium text-neutral-700 dark:text-neutral-200">
+                      Theme
+                    </span>
                   </div>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsSettingsOpen(true);
-                      if (typeof window !== 'undefined' && window.innerWidth < 1024) {
-                        setOpen(false);
-                      }
-                    }}
-                    className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium text-slate-700 dark:text-zinc-300 hover:bg-slate-200/60 dark:hover:bg-zinc-700/70 active:scale-[0.97] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500"
-                  >
-                    <IconSettings className="w-4 h-4 shrink-0" aria-hidden="true" />
-                    <span>Settings &amp; Wallet</span>
-                  </button>
-
                   <button
                     type="button"
                     onClick={logout}
-                    className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium text-slate-700 dark:text-zinc-300 hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400 active:scale-[0.97] transition-[transform,background-color,color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                    className="w-full flex items-center p-2 rounded-lg text-neutral-700 dark:text-neutral-200 hover:bg-red-50 dark:hover:bg-red-900/20 hover:text-red-600 dark:hover:text-red-400 transition-colors"
                   >
-                    <IconLogout className="w-4 h-4 shrink-0" aria-hidden="true" />
-                    <span>Sign Out</span>
+                    <IconLogout className="w-5 h-5" />
+                    <span className="ml-3 text-sm font-medium">Logout</span>
                   </button>
                 </div>
-              ) : (
-                <div className="flex flex-col items-center gap-2">
-                  <ThemeToggle size="sm" />
-                  <button
-                    type="button"
-                    onClick={() => setIsSettingsOpen(true)}
-                    title="Settings"
-                    aria-label="Open settings"
-                    className="w-10 h-10 rounded-xl flex items-center justify-center text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800 active:scale-[0.97] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500"
-                  >
-                    <IconSettings className="w-4 h-4" aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={logout}
-                    title="Sign Out"
-                    aria-label="Sign out"
-                    className="w-10 h-10 rounded-xl flex items-center justify-center text-slate-600 dark:text-zinc-300 hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400 active:scale-[0.97] transition-[transform,background-color,color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
-                  >
-                    <IconLogout className="w-4 h-4" aria-hidden="true" />
-                  </button>
-                </div>
-              )}
-            </SidebarFooter>
+              </SidebarFooter>
+            )}
           </SidebarBody>
         </Sidebar>
 
-        {/* Main Chat Surface */}
-        <main className="flex-1 flex flex-col min-w-0 h-full bg-white dark:bg-zinc-900 rounded-none lg:rounded-2xl shadow-sm border-0 lg:border border-slate-200/80 dark:border-white/10 relative overflow-hidden">
+        {/* Main Chat Area */}
+        <div className="flex-1 flex flex-col min-w-0 bg-white dark:bg-neutral-900 rounded-none sm:rounded-xl shadow-sm border-0 sm:border border-gray-200 dark:border-neutral-800 relative">
           <ChatHeader
             open={open}
             setOpen={setOpen}
@@ -872,29 +785,7 @@ function ChatPageContent({
             setShowModelModal={setShowModelModal}
             setIsSettingsOpen={setIsSettingsOpen}
             logout={logout}
-            layoutMode={layoutMode}
-            setLayoutMode={setLayoutMode}
-            credits={credits}
-            onOpenPlans={() => setShowPlansModal(true)}
-            backendOnline={backendStatus.isOnline}
           />
-
-          {error && (
-            <div
-              role="alert"
-              className="mx-3 sm:mx-4 mt-3 flex items-center justify-between gap-3 rounded-xl border border-rose-200 dark:border-rose-500/30 bg-rose-50 dark:bg-rose-950/30 px-3.5 py-2.5 text-xs sm:text-sm text-rose-800 dark:text-rose-200"
-            >
-              <span className="truncate">{error}</span>
-              <button
-                type="button"
-                onClick={() => setError(null)}
-                aria-label="Dismiss error banner"
-                className="p-1 rounded-md hover:bg-rose-500/10 active:scale-[0.97] transition-transform"
-              >
-                <IconX className="w-4 h-4" aria-hidden="true" />
-              </button>
-            </div>
-          )}
 
           <ChatArea
             messages={messages}
@@ -903,16 +794,12 @@ function ChatPageContent({
             isSubmitting={isSubmitting}
             hasActiveResponses={hasActiveResponses}
             messagesEndRef={messagesEndRef}
-            layoutMode={layoutMode}
-            onSelectPrompt={(prompt) => setInputValue(prompt)}
-            onOpenModelModal={() => setShowModelModal(true)}
           />
 
           <ChatInputBar
             inputValue={inputValue}
             setInputValue={setInputValue}
             attachedFiles={attachedFiles}
-            setAttachedFiles={setAttachedFiles}
             isSubmitting={isSubmitting}
             hasActiveResponses={hasActiveResponses}
             selectedModels={selectedModels}
@@ -920,20 +807,18 @@ function ChatPageContent({
             isAuthenticated={isAuthenticated}
             isClient={isClient}
             sendMessage={sendMessage}
-            onStopGeneration={abortAll}
-            onOpenModelModal={() => setShowModelModal(true)}
             backendOnline={backendStatus.isOnline}
             isReconnecting={isReconnecting}
             AI_CHAT_PLACEHOLDERS={AI_CHAT_PLACEHOLDERS}
           />
-        </main>
+        </div>
       </div>
 
       {isSettingsOpen && (
         <Suspense
           fallback={
-            <div className="fixed inset-0 z-50 bg-black/30 backdrop-blur-sm flex items-center justify-center">
-              <div className="animate-spin w-6 h-6 border-2 border-violet-500 border-t-transparent rounded-full" />
+            <div className="fixed inset-0 bg-black/20 flex items-center justify-center z-50">
+              <div className="animate-spin w-6 h-6 border-2 border-purple-500 border-t-transparent rounded-full" />
             </div>
           }
         >
@@ -967,8 +852,8 @@ export default function ChatPage() {
 
   if (authLoading) {
     return (
-      <div className="min-h-screen bg-[var(--bg-app)] flex items-center justify-center">
-        <div className="w-8 h-8 border-2 border-violet-500 border-t-transparent rounded-full animate-spin" />
+      <div className="min-h-screen flex items-center justify-center bg-gray-50 dark:bg-neutral-950">
+        <div className="animate-spin w-8 h-8 border-4 border-purple-600 border-t-transparent rounded-full" />
       </div>
     );
   }
@@ -988,14 +873,13 @@ export default function ChatPage() {
         setOpen={setOpen}
         locked={locked}
         setLocked={setLocked}
-        showPlansModal={showPlansModal}
         setShowPlansModal={setShowPlansModal}
       />
       {showPlansModal && (
         <Suspense
           fallback={
-            <div className="fixed inset-0 z-50 bg-black/30 backdrop-blur-sm flex items-center justify-center">
-              <div className="animate-spin w-6 h-6 border-2 border-violet-500 border-t-transparent rounded-full" />
+            <div className="fixed inset-0 bg-black/20 flex items-center justify-center z-50">
+              <div className="animate-spin w-6 h-6 border-2 border-purple-500 border-t-transparent rounded-full" />
             </div>
           }
         >
